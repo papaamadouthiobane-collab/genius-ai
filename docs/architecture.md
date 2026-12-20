@@ -39,3 +39,10 @@ agit sur un dépôt, observe, puis répond avec sources (`fichier:ligne`).
 - L'agent **choisit seul** son outil selon la question (badge visible dans l'interface)
 - Chaque réponse cite `fichier:ligne` réel du dépôt
 - Si l'info n'est pas dans le dépôt, il le dit explicitement
+
+## Upload de projet par l'étudiant
+- `POST /repo/upload` : reçoit un ZIP (max 50 Mo), l'extrait dans `demo-repo-{repo_id}/`
+- `index_repo` est appelé automatiquement → embeddings + ChromaDB
+- `repo_id` dynamique côté interface (state React)
+- Les 4 outils lisent `demo-repo-{repo_id}/` si le dossier existe, sinon `demo-repo/`
+- L'étudiant peut donc déposer son propre projet et poser ses questions
