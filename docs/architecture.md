@@ -1,31 +1,41 @@
 # Architecture — GENIUS AI
 
 ## Principe
-GENIUS AI est un agent IA : il comprend une demande, choisit des outils,
+GENIUS AI est un agent IA : il comprend une demande, choisit l'outil adapté,
 agit sur un dépôt, observe, puis répond avec sources (`fichier:ligne`).
 
 ## Couches
 1. Interface (Next.js) — `interface/web/app/page.tsx`
 2. API (FastAPI) — `interface/api.py`
-3. Orchestrateur — `agent/orchestrator.py`
-4. Outil — `agent/tools/search.py` (chercher_code)
+3. Orchestrateur — `agent/orchestrator.py` (routage par intention)
+4. Outils — `agent/tools/` (4 outils)
 5. Index — `indexer/indexer.py` (embeddings locaux + ChromaDB)
 6. Modèle IA — Groq (`openai/gpt-oss-120b`)
+
+## Les 4 outils de l'agent
+| Outil | Rôle | Déclencheur |
+|---|---|---|
+| `chercher_code` | Comprendre le code, retrouver les fichiers | Question générale |
+| `analyser_impact` | Anticiper les effets d'une modification | « impact », « affecté », « modifier » |
+| `analyser_erreur` | Diagnostiquer un bug | « erreur », « bug », « exception » |
+| `suggerer_tests` | Proposer des vérifications | « test », « vérifier » |
 
 ## Pipeline
 - `indexer/indexer.py` : découpe `demo-repo/` en chunks de 60 lignes,
   préfixe `Fichier: {file}`, embeddings `all-MiniLM-L6-v2`, stockage ChromaDB
 - `agent/tools/search.py` : embed la query, cherche k chunks, filtre
   `.gitignore`, `README.md`, `composer.json`, `config/*`, `storage/*`
-- `agent/orchestrator.py` : prompt système (réponse sourcée uniquement) + Groq
+- `agent/orchestrator.py` : détecte l'intention → appelle le bon outil → Groq → réponse sourcée
 - `interface/api.py` : `/chat`, `/repo/{id}/tree`, `/repo/{id}/file`
-- `interface/web/app/page.tsx` : chat + sources cliquables + panneau latéral surligné
+- `interface/web/app/page.tsx` : chat + badge outil + sources cliquables + panneau latéral surligné
 
-## Outils implémentés
-- `chercher_code` — recherche sémantique dans le dépôt
-- `lister_structure` — arborescence via `/repo/{id}/tree`
-- `expliquer_fichier` — lecture via `/repo/{id}/file` + LLM
+## Démo — 4 questions, 4 outils
+1. « Comment ajouter un produit ? » → `chercher_code`
+2. « Quels fichiers impactés si je modifie Product.php ? » → `analyser_impact`
+3. « J'ai une erreur SQLSTATE[42S02]... » → `analyser_erreur`
+4. « Quels tests après avoir modifié ProductController ? » → `suggerer_tests`
 
-## Scénario de démo
-Repo Laravel → question « Comment ajouter un produit ? »
-→ l'agent cherche dans le dépôt → réponse sourcée avec sources cliquables
+## Différenciateur vs chatbot
+- L'agent **choisit seul** son outil selon la question (badge visible dans l'interface)
+- Chaque réponse cite `fichier:ligne` réel du dépôt
+- Si l'info n'est pas dans le dépôt, il le dit explicitement
