@@ -9,9 +9,8 @@ const inter = Inter({
   weight: ["400", "500", "600", "700"],
 });
 
-// URL de base de l'API FastAPI locale et dépôt analysé
+// URL de base de l'API FastAPI locale
 const API_URL = "http://localhost:8000";
-const REPO_ID = "test1";
 
 // Étapes affichées pendant l'analyse de l'agent
 const ETAPES_ANALYSE = [
@@ -40,6 +39,13 @@ interface ChatResponse {
   reponse: string;
   sources: Source[];
   outil?: string;
+}
+
+// Représente la réponse JSON de POST /repo/upload
+interface UploadResponse {
+  repo_id: string;
+  nb_fichiers: number;
+  nb_chunks: number;
 }
 
 // Compte combien de sources retournées sont réellement citées dans la réponse
@@ -265,7 +271,33 @@ function IconeOutil({ className = "h-3.5 w-3.5" }: { className?: string }) {
   );
 }
 
+// Icône SVG upload pour la zone de dépôt ZIP
+function IconeUpload({ className = "h-5 w-5" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+      <polyline points="17 8 12 3 7 8" />
+      <line x1="12" y1="3" x2="12" y2="15" />
+    </svg>
+  );
+}
+
 export default function Home() {
+  const [repoId, setRepoId] = useState("test1");
+  const [uploadEnCours, setUploadEnCours] = useState(false);
+  const [erreurUpload, setErreurUpload] = useState<string | null>(null);
+  const [projetCharge, setProjetCharge] = useState<UploadResponse | null>(null);
+  const [glisserActif, setGlisserActif] = useState(false);
+
   const [question, setQuestion] = useState("");
   const [reponse, setReponse] = useState<string | null>(null);
   const [sources, setSources] = useState<Source[]>([]);
@@ -315,7 +347,7 @@ export default function Home() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          repo_id: REPO_ID,
+          repo_id: repoId,
           question: questionNettoyee,
         }),
       });
@@ -348,7 +380,58 @@ export default function Home() {
     }
   };
 
-  // Ouvre le panneau latéral et charge le fichier via GET /repo/test1/file?path=...
+  // Envoie une archive ZIP vers POST /repo/upload et met à jour le repoId actif
+  const handleUploadZip = async (fichier: File) => {
+    if (!fichier.name.toLowerCase().endsWith(".zip")) {
+      setErreurUpload("Veuillez sélectionner un fichier au format .zip.");
+      return;
+    }
+
+    setUploadEnCours(true);
+    setErreurUpload(null);
+
+    try {
+      const formData = new FormData();
+      formData.append("file", fichier);
+
+      const res = await fetch(`${API_URL}/repo/upload`, {
+        method: "POST",
+        body: formData,
+      });
+
+      if (!res.ok) {
+        let message = `Erreur lors de l'upload (${res.status}).`;
+        try {
+          const data = (await res.json()) as { detail?: string };
+          if (data.detail) {
+            message = data.detail;
+          }
+        } catch {
+          // Conserve le message par défaut si la réponse n'est pas au format JSON
+        }
+        throw new Error(message);
+      }
+
+      const data = (await res.json()) as UploadResponse;
+      setRepoId(data.repo_id);
+      setProjetCharge(data);
+      setReponse(null);
+      setSources([]);
+      setOutilUtilise(null);
+      setSourceActive(null);
+      setErreur(null);
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : "Impossible d'envoyer l'archive ZIP vers l'API.";
+      setErreurUpload(message);
+    } finally {
+      setUploadEnCours(false);
+    }
+  };
+
+  // Ouvre le panneau latéral et charge le fichier via GET /repo/{repoId}/file?path=...
   const handleOuvrirSource = async (source: Source) => {
     setSourceActive(source);
     setChargementFichier(true);
@@ -356,7 +439,7 @@ export default function Home() {
     setContenuFichier("");
 
     try {
-      const url = `${API_URL}/repo/${REPO_ID}/file?path=${encodeURIComponent(
+      const url = `${API_URL}/repo/${repoId}/file?path=${encodeURIComponent(
         source.file
       )}`;
       const res = await fetch(url);
@@ -471,6 +554,80 @@ export default function Home() {
             L&apos;agent intelligent pour comprendre, analyser et faire évoluer ton code
           </p>
         </header>
+
+        {/* Zone d'upload de projet ZIP (drag & drop ou sélection) */}
+        <section
+          className="animate-fade-in-up mb-5"
+          style={{ animationDelay: "60ms" }}
+        >
+          <label
+            onDragOver={(e) => {
+              e.preventDefault();
+              setGlisserActif(true);
+            }}
+            onDragLeave={() => setGlisserActif(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setGlisserActif(false);
+              const fichier = e.dataTransfer.files?.[0];
+              if (fichier) void handleUploadZip(fichier);
+            }}
+            className={`flex cursor-pointer flex-col items-center justify-between gap-3 rounded-2xl border border-dashed px-5 py-4 backdrop-blur-xl transition sm:flex-row ${
+              glisserActif
+                ? "border-cyan-400 bg-cyan-500/15"
+                : "border-slate-700/60 bg-slate-900/50 hover:border-cyan-500/50 hover:bg-slate-900/70"
+            }`}
+          >
+            <input
+              type="file"
+              accept=".zip"
+              disabled={uploadEnCours}
+              onChange={(e) => {
+                const fichier = e.target.files?.[0];
+                if (fichier) void handleUploadZip(fichier);
+                e.target.value = "";
+              }}
+              className="hidden"
+            />
+            <div className="flex items-center gap-3 text-sm">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-cyan-500/30 bg-cyan-500/10 text-cyan-300">
+                <IconeUpload className="h-4 w-4" />
+              </div>
+              <div>
+                <p className="font-medium text-slate-200">
+                  {uploadEnCours
+                    ? "Envoi et indexation du projet en cours..."
+                    : "Glisse un projet .zip ici ou clique pour importer"}
+                </p>
+                <p className="text-xs text-slate-400">
+                  Taille max : 50 Mo · Indexation automatique dans ChromaDB
+                </p>
+              </div>
+            </div>
+
+            {uploadEnCours ? (
+              <span className="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
+            ) : projetCharge ? (
+              <span className="inline-flex items-center gap-2 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 font-mono text-xs text-emerald-300">
+                Projet chargé : {projetCharge.repo_id} ({projetCharge.nb_fichiers} fichiers)
+              </span>
+            ) : (
+              <span className="rounded-xl border border-slate-700/70 bg-slate-950/60 px-3 py-1.5 font-mono text-xs text-slate-300">
+                Dépôt actif : {repoId}
+              </span>
+            )}
+          </label>
+
+          {erreurUpload && (
+            <div
+              role="alert"
+              className="mt-3 rounded-xl border border-red-500/40 bg-red-950/60 px-4 py-2.5 text-xs text-red-200"
+            >
+              <strong className="font-semibold text-red-300">Erreur upload :</strong>{" "}
+              {erreurUpload}
+            </div>
+          )}
+        </section>
 
         {/* 2. Barre de question */}
         <section

@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import shutil
+import time
+import zipfile
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 from agent.orchestrator import repondre
+from indexer.indexer import index_repo
 
 # Charge les variables d'environnement depuis .env (notamment GROQ_API_KEY)
 load_dotenv()
@@ -24,6 +29,9 @@ _ = os.getenv("GROQ_API_KEY", "")
 # Dossiers de référence pour les index et le dépôt de démonstration
 DOSSIER_INDEX = Path("indexes")
 DOSSIER_DEMO_REPO = Path("demo-repo")
+
+# Taille maximale autorisée pour l'upload d'une archive ZIP (50 Mo)
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
 # Initialisation de l'application FastAPI
 app = FastAPI(
@@ -53,6 +61,65 @@ class ChatRequest(BaseModel):
 def health() -> dict[str, str]:
     """Vérifie que l'API est démarrée et opérationnelle."""
     return {"status": "ok"}
+
+
+@app.post("/repo/upload")
+async def upload_repo(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Reçoit une archive ZIP, l'extrait dans demo-repo-{repo_id}/ et l'indexe."""
+    contenu = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(contenu) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Le fichier ZIP dépasse la limite autorisée de 50 Mo.",
+        )
+
+    if not contenu or not zipfile.is_zipfile(io.BytesIO(contenu)):
+        raise HTTPException(
+            status_code=400,
+            detail="Le fichier envoyé n'est pas une archive ZIP valide.",
+        )
+
+    repo_id = f"repo_{int(time.time())}"
+    dossier_extraction = Path(f"demo-repo-{repo_id}").resolve()
+    if dossier_extraction.exists():
+        repo_id = f"repo_{int(time.time() * 1000)}"
+        dossier_extraction = Path(f"demo-repo-{repo_id}").resolve()
+
+    try:
+        dossier_extraction.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(io.BytesIO(contenu)) as archive:
+            # Vérifie chaque entrée pour empêcher toute traversée de répertoire (Zip Slip)
+            for membre in archive.infolist():
+                chemin_cible = (dossier_extraction / membre.filename).resolve()
+                if not chemin_cible.is_relative_to(dossier_extraction):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Archive ZIP invalide (chemin hors du dossier cible).",
+                    )
+            archive.extractall(dossier_extraction)
+    except HTTPException:
+        shutil.rmtree(dossier_extraction, ignore_errors=True)
+        raise
+    except (zipfile.BadZipFile, OSError) as exc:
+        shutil.rmtree(dossier_extraction, ignore_errors=True)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Impossible d'extraire l'archive ZIP : {exc}",
+        ) from exc
+
+    try:
+        tree = index_repo(str(dossier_extraction), repo_id)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Erreur lors de l'indexation du dépôt : {exc}",
+        ) from exc
+
+    return {
+        "repo_id": repo_id,
+        "nb_fichiers": len(tree["files"]),
+        "nb_chunks": tree["nb_chunks"],
+    }
 
 
 @app.get("/repo/{repo_id}/tree")
@@ -154,9 +221,14 @@ def get_repo_file(
             detail="Le paramètre 'path' est obligatoire.",
         )
 
-    # Protection contre les traversées de répertoire (ex: ../secret)
-    racine_demo = DOSSIER_DEMO_REPO.resolve()
-    chemin_fichier = (DOSSIER_DEMO_REPO / chemin_relatif).resolve()
+    # Utilise demo-repo-{repo_id}/ pour un dépôt uploadé, sinon demo-repo/ par défaut
+    dossier_upload = Path(f"demo-repo-{repo_id}")
+    racine_demo = (
+        dossier_upload.resolve()
+        if dossier_upload.is_dir()
+        else DOSSIER_DEMO_REPO.resolve()
+    )
+    chemin_fichier = (racine_demo / chemin_relatif).resolve()
     if not chemin_fichier.is_relative_to(racine_demo):
         raise HTTPException(
             status_code=400,

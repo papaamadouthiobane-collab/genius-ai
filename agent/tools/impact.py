@@ -205,12 +205,21 @@ def _compiler_motifs(symboles: dict[str, list[str]]) -> list[tuple[re.Pattern[st
     return motifs
 
 
+def _resoudre_dossier_repo(repo_id: str) -> Path:
+    """Retourne demo-repo-{repo_id}/ si ce dossier existe, sinon demo-repo/."""
+    if repo_id and re.fullmatch(r"[A-Za-z0-9_-]+", repo_id):
+        candidat = Path(f"demo-repo-{repo_id}").resolve()
+        if candidat.is_dir():
+            return candidat
+    return DOSSIER_DEMO_REPO.resolve()
+
+
 def analyser_impact(repo_id: str, fichier_cible: str) -> dict:
-    """Identifie les fichiers de demo-repo/ qui importent, utilisent ou référencent la cible.
+    """Identifie les fichiers du dépôt qui importent, utilisent ou référencent la cible.
 
     Args:
         repo_id: Identifiant du dépôt indexé.
-        fichier_cible: Chemin relatif du fichier cible dans demo-repo/.
+        fichier_cible: Chemin relatif du fichier cible dans le dépôt.
 
     Returns:
         Dictionnaire de la forme :
@@ -222,7 +231,6 @@ def analyser_impact(repo_id: str, fichier_cible: str) -> dict:
             "nb_impactes": int,
         }
     """
-    _ = repo_id
     cible_norm = (fichier_cible or "").strip().replace("\\", "/").lstrip("./")
     if not cible_norm:
         return {
@@ -231,8 +239,8 @@ def analyser_impact(repo_id: str, fichier_cible: str) -> dict:
             "nb_impactes": 0,
         }
 
-    racine_demo = DOSSIER_DEMO_REPO.resolve()
-    chemin_cible = (DOSSIER_DEMO_REPO / cible_norm).resolve()
+    racine_demo = _resoudre_dossier_repo(repo_id)
+    chemin_cible = (racine_demo / cible_norm).resolve()
     if not racine_demo.is_dir() or not chemin_cible.is_relative_to(racine_demo):
         return {
             "fichier_cible": cible_norm,

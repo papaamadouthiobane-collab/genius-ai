@@ -153,12 +153,21 @@ def _generer_suggestions_methode(nom_methode: str) -> list[str]:
     ]
 
 
+def _resoudre_dossier_repo(repo_id: str) -> Path:
+    """Retourne demo-repo-{repo_id}/ si ce dossier existe, sinon demo-repo/."""
+    if repo_id and re.fullmatch(r"[A-Za-z0-9_-]+", repo_id):
+        candidat = Path(f"demo-repo-{repo_id}").resolve()
+        if candidat.is_dir():
+            return candidat
+    return DOSSIER_DEMO_REPO.resolve()
+
+
 def suggerer_tests(repo_id: str, fichier_cible: str) -> dict:
     """Identifie les tests existants, les zones à tester et des suggestions en français.
 
     Args:
         repo_id: Identifiant du dépôt indexé dans `indexes/{repo_id}`.
-        fichier_cible: Chemin relatif du fichier cible dans `demo-repo/`.
+        fichier_cible: Chemin relatif du fichier cible dans le dépôt.
 
     Returns:
         Dictionnaire de la forme :
@@ -172,7 +181,7 @@ def suggerer_tests(repo_id: str, fichier_cible: str) -> dict:
         }
     """
     cible_norm = (fichier_cible or "").strip().replace("\\", "/").lstrip("./")
-    racine_demo = DOSSIER_DEMO_REPO.resolve()
+    racine_demo = _resoudre_dossier_repo(repo_id)
     tests_existants = _lister_tests_existants(racine_demo)
 
     if not cible_norm:
@@ -184,7 +193,7 @@ def suggerer_tests(repo_id: str, fichier_cible: str) -> dict:
         }
 
     # Vérification de sécurité pour éviter toute traversée de répertoire
-    chemin_cible = (DOSSIER_DEMO_REPO / cible_norm).resolve()
+    chemin_cible = (racine_demo / cible_norm).resolve()
     cible_valide = chemin_cible.is_relative_to(racine_demo)
 
     zones_a_tester: list[dict] = []

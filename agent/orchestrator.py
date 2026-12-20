@@ -104,9 +104,18 @@ def _normaliser_sources(elements: list[dict]) -> list[dict]:
     return sources
 
 
-def _lister_fichiers_demo() -> list[str]:
-    """Liste les chemins relatifs présents dans demo-repo/ (en ignorant les dossiers exclus)."""
-    racine = DOSSIER_DEMO_REPO.resolve()
+def _resoudre_dossier_repo(repo_id: str) -> Path:
+    """Retourne demo-repo-{repo_id}/ si ce dossier existe, sinon demo-repo/."""
+    if repo_id and re.fullmatch(r"[A-Za-z0-9_-]+", repo_id):
+        candidat = Path(f"demo-repo-{repo_id}").resolve()
+        if candidat.is_dir():
+            return candidat
+    return DOSSIER_DEMO_REPO.resolve()
+
+
+def _lister_fichiers_demo(repo_id: str) -> list[str]:
+    """Liste les chemins relatifs présents dans le dépôt actif (en ignorant les dossiers exclus)."""
+    racine = _resoudre_dossier_repo(repo_id)
     if not racine.is_dir():
         return []
 
@@ -121,7 +130,7 @@ def _lister_fichiers_demo() -> list[str]:
 
 def _resoudre_fichier_cible(repo_id: str, question: str) -> str:
     """Extrait le fichier cible de la question ou le déduit via chercher_code."""
-    fichiers_demo = _lister_fichiers_demo()
+    fichiers_demo = _lister_fichiers_demo(repo_id)
 
     # 1. Recherche d'un chemin explicite avec extension dans la question
     match_chemin = REGEX_CHEMIN_FICHIER.search(question)
