@@ -10,7 +10,7 @@ from groq import Groq
 from agent.tools.search import chercher_code
 
 # Modèle Groq utilisé pour générer la réponse à partir des extraits trouvés
-MODELE_GROQ = "llama-3.3-70b-versatile"
+MODELE_GROQ = "openai/gpt-oss-120b"
 
 # Nombre d'extraits de code récupérés pour chaque question
 NB_EXTRAITS = 5

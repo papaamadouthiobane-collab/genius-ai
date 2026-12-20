@@ -17,6 +17,24 @@ DOSSIER_INDEX = Path("indexes")
 # Nom de la collection ChromaDB contenant les chunks de code
 NOM_COLLECTION = "code"
 
+# Fichiers ignorés lors de la recherche (config, méta ou points d'entrée générés)
+IGNORE_FILES = {
+    ".gitignore",
+    ".env.example",
+    ".gitattributes",
+    ".editorconfig",
+    "README.md",
+    "composer.json",
+    "composer.lock",
+    "package.json",
+    "public/index.php",
+    "public/robots.txt",
+    "public/.htaccess",
+}
+
+# Préfixes de dossiers ignorés lors de la recherche
+IGNORE_PREFIXES = ("storage/", "config/", "bootstrap/")
+
 # Cache global pour ne charger le modèle d'embedding qu'une seule fois
 _MODELE_CACHE: SentenceTransformer | None = None
 
@@ -60,11 +78,11 @@ def chercher_code(repo_id: str, query: str, k: int = 5) -> list[dict]:
         # La collection n'existe pas encore pour ce dépôt
         return []
 
-    # Évite de demander plus de résultats que de chunks présents dans l'index
+    # Vérifie que la collection n'est pas vide et élargit la fenêtre pour compenser les fichiers filtrés
     total_chunks = collection.count()
     if total_chunks == 0:
         return []
-    n_results = min(k, total_chunks)
+    n_results = min(total_chunks, max(k * 10, 50))
 
     # Calcule l'embedding de la requête avec le modèle en cache
     modele = _obtenir_modele()
@@ -81,17 +99,24 @@ def chercher_code(repo_id: str, query: str, k: int = 5) -> list[dict]:
     documents = (resultats.get("documents") or [[]])[0]
     metadatas: list[dict[str, Any] | None] = (resultats.get("metadatas") or [[]])[0]
 
-    # Formate chaque chunk selon le contrat attendu par l'agent
+    # Formate chaque chunk selon le contrat attendu par l'agent en filtrant les fichiers ignorés
     chunks: list[dict] = []
     for contenu, meta in zip(documents, metadatas):
         infos = meta or {}
+        fichier = str(infos.get("file", "")).replace("\\", "/")
+
+        if fichier in IGNORE_FILES or fichier.startswith(IGNORE_PREFIXES):
+            continue
+
         chunks.append(
             {
-                "file": infos.get("file", ""),
+                "file": fichier,
                 "start_line": infos.get("start_line", 0),
                 "end_line": infos.get("end_line", 0),
                 "content": contenu,
             }
         )
+        if len(chunks) >= k:
+            break
 
     return chunks
