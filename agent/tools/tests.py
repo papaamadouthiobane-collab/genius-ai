@@ -1,0 +1,267 @@
+"""Outil de suggestion de tests : détecte les tests existants et les zones à couvrir."""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+
+from agent.tools.search import chercher_code
+
+# Dossier racine du dépôt analysé
+DOSSIER_DEMO_REPO = Path("demo-repo")
+
+# Nombre d'extraits liés récupérés via la recherche sémantique
+NB_EXTRAITS_LIES = 5
+
+# Dossiers ignorés lors du parcours du dépôt
+IGNORED_DIRS: set[str] = {
+    "node_modules",
+    "vendor",
+    ".git",
+    "venv",
+    "__pycache__",
+}
+
+# Extensions binaires ou non pertinentes pour des fichiers de test
+IGNORED_EXTENSIONS: tuple[str, ...] = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".ico",
+    ".svg",
+    ".pdf",
+    ".zip",
+    ".lock",
+    ".min.js",
+)
+
+# Noms de dossiers reconnus comme contenant des tests
+TEST_DIR_NAMES: set[str] = {"tests", "test", "__tests__"}
+
+# Motifs de noms de fichiers de test (Python, PHP/Laravel, JS/TS)
+REGEX_FICHIER_TEST = re.compile(
+    r"(^test_.*\.py$|_test\.py$|test\.php$|\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs)$)",
+    re.IGNORECASE,
+)
+
+# Expressions régulières pour repérer les fonctions/méthodes dans le fichier cible
+REGEX_FONCTION_PHP_JS = re.compile(
+    r"^\s*(?:public\s+|protected\s+|private\s+|static\s+|async\s+)*function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("
+)
+REGEX_FONCTION_PY = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+
+# Suggestions adaptées aux méthodes courantes (notamment CRUD Laravel)
+SUGGESTIONS_PAR_METHODE: dict[str, list[str]] = {
+    "index": [
+        "Tester la méthode index() et vérifier le format et le statut de la liste retournée.",
+    ],
+    "show": [
+        "Tester la méthode show() avec un identifiant existant et avec un identifiant introuvable (404).",
+    ],
+    "store": [
+        "Tester la méthode store() avec des données valides.",
+        "Tester la validation de store() avec des données invalides ou manquantes.",
+    ],
+    "create": [
+        "Tester la méthode create() et vérifier l'accès au formulaire ou la création attendue.",
+    ],
+    "update": [
+        "Tester la méthode update() avec des données valides.",
+        "Tester la méthode update() avec des données invalides ou une ressource inexistante.",
+    ],
+    "destroy": [
+        "Tester la méthode destroy() et vérifier la suppression effective ainsi que le cas introuvable.",
+    ],
+    "delete": [
+        "Tester la méthode delete() et vérifier le comportement si la cible n'existe pas.",
+    ],
+    "login": [
+        "Tester la méthode login() avec des identifiants valides et invalides.",
+    ],
+    "logout": [
+        "Tester la méthode logout() et vérifier l'invalidation de la session ou du jeton.",
+    ],
+    "register": [
+        "Tester la méthode register() avec des données valides et le rejet des doublons.",
+    ],
+}
+
+
+def _est_fichier_test(rel_path: str) -> bool:
+    """Indique si un chemin relatif correspond à un fichier de test."""
+    chemin = Path(rel_path)
+    parties_dossier = {p.lower() for p in chemin.parts[:-1]}
+    if parties_dossier & TEST_DIR_NAMES:
+        return True
+    return bool(REGEX_FICHIER_TEST.search(chemin.name))
+
+
+def _lister_tests_existants(racine_demo: Path) -> list[str]:
+    """Parcourt demo-repo/ et retourne la liste triée des fichiers de test existants."""
+    if not racine_demo.is_dir():
+        return []
+
+    tests: list[str] = []
+    for current_dir, dirnames, filenames in os.walk(racine_demo):
+        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+
+        for filename in filenames:
+            if filename.lower().endswith(IGNORED_EXTENSIONS):
+                continue
+
+            full_path = Path(current_dir) / filename
+            rel_path = full_path.relative_to(racine_demo).as_posix()
+            if _est_fichier_test(rel_path):
+                tests.append(rel_path)
+
+    return sorted(tests)
+
+
+def _extraire_methodes(chemin_cible: Path) -> list[tuple[str, int]]:
+    """Retourne les couples (nom_methode, numero_ligne) trouvés dans le fichier cible."""
+    if not chemin_cible.is_file():
+        return []
+
+    try:
+        lignes = chemin_cible.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
+
+    methodes: list[tuple[str, int]] = []
+    for numero_ligne, ligne in enumerate(lignes, start=1):
+        match = REGEX_FONCTION_PHP_JS.match(ligne) or REGEX_FONCTION_PY.match(ligne)
+        if not match:
+            continue
+        nom = match.group(1)
+        if nom.startswith("__"):
+            continue
+        methodes.append((nom, numero_ligne))
+
+    return methodes
+
+
+def _generer_suggestions_methode(nom_methode: str) -> list[str]:
+    """Produit des suggestions de tests en français pour une méthode donnée."""
+    cle = nom_methode.lower()
+    if cle in SUGGESTIONS_PAR_METHODE:
+        return SUGGESTIONS_PAR_METHODE[cle]
+    return [
+        f"Tester la méthode {nom_methode}() dans son cas nominal.",
+        f"Tester les cas limites et erreurs de {nom_methode}().",
+    ]
+
+
+def suggerer_tests(repo_id: str, fichier_cible: str) -> dict:
+    """Identifie les tests existants, les zones à tester et des suggestions en français.
+
+    Args:
+        repo_id: Identifiant du dépôt indexé dans `indexes/{repo_id}`.
+        fichier_cible: Chemin relatif du fichier cible dans `demo-repo/`.
+
+    Returns:
+        Dictionnaire de la forme :
+        {
+            "fichier_cible": str,
+            "tests_existants": [str],
+            "zones_a_tester": [
+                {"file": str, "start_line": int, "end_line": int, "raison": str}
+            ],
+            "suggestions": [str],
+        }
+    """
+    cible_norm = (fichier_cible or "").strip().replace("\\", "/").lstrip("./")
+    racine_demo = DOSSIER_DEMO_REPO.resolve()
+    tests_existants = _lister_tests_existants(racine_demo)
+
+    if not cible_norm:
+        return {
+            "fichier_cible": "",
+            "tests_existants": tests_existants,
+            "zones_a_tester": [],
+            "suggestions": [],
+        }
+
+    # Vérification de sécurité pour éviter toute traversée de répertoire
+    chemin_cible = (DOSSIER_DEMO_REPO / cible_norm).resolve()
+    cible_valide = chemin_cible.is_relative_to(racine_demo)
+
+    zones_a_tester: list[dict] = []
+    suggestions: list[str] = []
+    cles_zones: set[tuple[str, int, int]] = set()
+
+    def ajouter_suggestion(texte: str) -> None:
+        if texte not in suggestions:
+            suggestions.append(texte)
+
+    # 1. Inspecte les méthodes du fichier cible pour proposer des tests précis
+    if cible_valide:
+        methodes = _extraire_methodes(chemin_cible)
+        for nom_methode, ligne in methodes:
+            cle_zone = (cible_norm, ligne, ligne)
+            if cle_zone not in cles_zones:
+                cles_zones.add(cle_zone)
+                zones_a_tester.append(
+                    {
+                        "file": cible_norm,
+                        "start_line": ligne,
+                        "end_line": ligne,
+                        "raison": f"Méthode '{nom_methode}()' détectée dans le fichier cible",
+                    }
+                )
+            for item in _generer_suggestions_methode(nom_methode):
+                ajouter_suggestion(item)
+
+    # 2. Recherche les fichiers et extraits liés au fichier cible via chercher_code
+    stem = Path(cible_norm).stem
+    requete = f"{cible_norm} {stem}".strip()
+    extraits_lies = chercher_code(repo_id, requete, k=NB_EXTRAITS_LIES) if repo_id else []
+
+    for extrait in extraits_lies:
+        fichier = str(extrait.get("file", "")).replace("\\", "/")
+        if not fichier or _est_fichier_test(fichier):
+            continue
+
+        debut = int(extrait.get("start_line", 0))
+        fin = int(extrait.get("end_line", debut))
+        cle_zone = (fichier, debut, fin)
+        if cle_zone in cles_zones:
+            continue
+        cles_zones.add(cle_zone)
+
+        raison = (
+            "Bloc principal du fichier cible à couvrir"
+            if fichier == cible_norm
+            else f"Code lié au fichier cible '{cible_norm}'"
+        )
+        zones_a_tester.append(
+            {
+                "file": fichier,
+                "start_line": debut,
+                "end_line": fin,
+                "raison": raison,
+            }
+        )
+
+    # 3. Signale l'absence éventuelle d'un fichier de test dédié au fichier cible
+    a_test_dedie = any(
+        stem.lower() in Path(test_path).stem.lower()
+        for test_path in tests_existants
+    ) if stem else False
+    if not a_test_dedie:
+        ajouter_suggestion(
+            f"Créer un fichier de test dédié pour '{cible_norm}' (aucun test correspondant détecté)."
+        )
+
+    if not suggestions:
+        ajouter_suggestion(
+            f"Ajouter des tests unitaires et d'intégration pour vérifier le comportement de '{cible_norm}'."
+        )
+
+    return {
+        "fichier_cible": cible_norm,
+        "tests_existants": tests_existants,
+        "zones_a_tester": zones_a_tester,
+        "suggestions": suggestions[:12],
+    }
