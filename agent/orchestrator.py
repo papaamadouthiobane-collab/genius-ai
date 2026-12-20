@@ -11,7 +11,9 @@ from dotenv import load_dotenv
 from groq import Groq
 
 from agent.tools.error import analyser_erreur
+from agent.tools.explain import expliquer_fonction
 from agent.tools.impact import analyser_impact
+from agent.tools.quality import analyser_qualite
 from agent.tools.search import chercher_code
 from agent.tools.tests import suggerer_tests
 
@@ -53,10 +55,21 @@ Règles strictes :
 4. Si les extraits ne suffisent pas à expliquer l'erreur, dis simplement : "je n'ai pas trouvé".
 5. Réponds en français, de manière claire et concise."""
 
+# Prompt système dédié à l'explication d'une fonction ou méthode
+PROMPT_SYSTEME_EXPLAIN = """Tu es GENIUS AI, un agent IA spécialisé dans la compréhension de code.
+
+Règles strictes :
+1. Explique le rôle, les paramètres, la logique et la valeur de retour UNIQUEMENT à partir du code fourni.
+2. N'invente rien et ne suppose pas ce qui n'est pas visible dans les extraits.
+3. Cite systématiquement tes sources au format `fichier:ligne` (par exemple `app.py:12` ou `app.py:12-28`).
+4. Réponds en français, de manière claire et structurée."""
+
 # Motifs de détection d'intention (appliqués sur texte normalisé sans accents et en minuscules)
 REGEX_INTENTION_TEST = re.compile(r"\b(test\w*|verifi\w*)\b")
 REGEX_INTENTION_ERREUR = re.compile(r"\b(erreur\w*|bug\w*|exception\w*|crash\w*)\b")
+REGEX_INTENTION_QUALITE = re.compile(r"\b(qualite\w*|propre\w*|dette\w*|smell\w*)\b")
 REGEX_INTENTION_IMPACT = re.compile(r"\b(impact\w*|affecte\w*|consequence\w*|modifi\w*)\b")
+REGEX_INTENTION_EXPLAIN = re.compile(r"\b(fonction\b|fonctions\b|methode\w*|comment fonctionne)\b")
 
 # Motifs d'extraction d'un chemin ou nom de classe dans la question
 REGEX_CHEMIN_FICHIER = re.compile(
@@ -72,14 +85,18 @@ def _normaliser_texte(texte: str) -> str:
 
 
 def _detecter_intention(question: str) -> str:
-    """Détermine l'outil adapté selon l'ordre de priorité : tests, erreurs, impact, recherche."""
+    """Détermine l'outil adapté selon l'ordre de priorité demandé."""
     normalise = _normaliser_texte(question)
     if REGEX_INTENTION_TEST.search(normalise):
         return "suggerer_tests"
     if REGEX_INTENTION_ERREUR.search(normalise):
         return "analyser_erreur"
+    if REGEX_INTENTION_QUALITE.search(normalise):
+        return "analyser_qualite"
     if REGEX_INTENTION_IMPACT.search(normalise):
         return "analyser_impact"
+    if REGEX_INTENTION_EXPLAIN.search(normalise):
+        return "expliquer_fonction"
     return "chercher_code"
 
 
@@ -341,6 +358,151 @@ def _traiter_tests(repo_id: str, question: str) -> dict:
     }
 
 
+def _extraire_nom_fonction(question: str) -> str:
+    """Extrait le nom de fonction ou méthode ciblé dans la question."""
+    # 1. Appel explicite avec parenthèses, ex: store() ou calculerTotal()
+    match_parens = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(\)", question)
+    if match_parens:
+        return match_parens.group(1)
+
+    # 2. Mot qui suit "fonction" ou "méthode", ex: "la fonction store"
+    match_apres = re.search(
+        r"\b(?:fonction|fonctions|m[eé]thode|m[eé]thodes)\s+(?:de\s+|du\s+|d['’])?[`'\"]?([A-Za-z_][A-Za-z0-9_]{1,})[`'\"]?",
+        question,
+        re.IGNORECASE,
+    )
+    if match_apres:
+        candidat = match_apres.group(1)
+        if candidat.lower() not in {"qui", "que", "quoi", "dans", "pour", "avec", "sur"}:
+            return candidat
+
+    # 3. Identifiant technique en snake_case ou camelCase présent dans la question
+    for token in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]{2,})\b", question):
+        if "_" in token or (any(c.islower() for c in token) and any(c.isupper() for c in token[1:])):
+            return token
+
+    return ""
+
+
+def _traiter_qualite(repo_id: str, question: str) -> dict:
+    """Exécute analyser_qualite sur un fichier cible ou sur les 20 plus gros fichiers."""
+    fichiers_demo = _lister_fichiers_demo(repo_id)
+    fichier_cible = ""
+
+    # On ne cible un fichier précis que s'il est explicitement nommé dans la question
+    match_chemin = REGEX_CHEMIN_FICHIER.search(question)
+    if match_chemin:
+        candidat = match_chemin.group(1).replace("\\", "/").lstrip("./").lower()
+        for rel in fichiers_demo:
+            if rel.lower() == candidat or rel.lower().endswith(f"/{candidat}"):
+                fichier_cible = rel
+                break
+    else:
+        match_classe = REGEX_NOM_CLASSE.search(question)
+        if match_classe:
+            nom = match_classe.group(1).lower()
+            for rel in fichiers_demo:
+                if Path(rel).stem.lower() == nom:
+                    fichier_cible = rel
+                    break
+
+    resultat = analyser_qualite(repo_id, fichier_cible)
+    signaux = resultat.get("signaux", [])
+    score = resultat.get("score_qualite", 100)
+    nb_signaux = resultat.get("nb_signaux", len(signaux))
+    cible_label = resultat.get("fichier", fichier_cible or "dépôt")
+
+    if not signaux:
+        sources = [{"file": fichier_cible, "start_line": 1, "end_line": 1}] if fichier_cible else []
+        return {
+            "reponse": (
+                f"**Analyse de qualité de `{cible_label}`** — Score : **{score}/100**\n\n"
+                "Aucun signal de dette technique détecté."
+            ),
+            "sources": sources,
+            "outil": "analyser_qualite",
+        }
+
+    lignes = [
+        f"**Analyse de qualité de `{cible_label}`** — Score : **{score}/100** ({nb_signaux} signal(aux) détecté(s)) :",
+        "",
+    ]
+    for signal in signaux[:12]:
+        debut = signal.get("start_line", 0)
+        fin = signal.get("end_line", debut)
+        ref = f"{signal['file']}:{debut}" if debut == fin else f"{signal['file']}:{debut}-{fin}"
+        lignes.append(f"- `{ref}` — {signal.get('description', '')}")
+
+    if len(signaux) > 12:
+        lignes.append(f"- *… et {len(signaux) - 12} autre(s) signal(aux).*")
+
+    return {
+        "reponse": "\n".join(lignes),
+        "sources": _normaliser_sources(signaux[:12]),
+        "outil": "analyser_qualite",
+    }
+
+
+def _traiter_explication(repo_id: str, question: str) -> dict:
+    """Exécute expliquer_fonction puis synthétise l'explication avec Groq."""
+    nom_fonction = _extraire_nom_fonction(question)
+    if not nom_fonction:
+        # Si aucun nom de fonction n'est identifiable, on bascule sur une recherche sémantique
+        extraits = chercher_code(repo_id, question, k=NB_EXTRAITS)
+        if not extraits:
+            return {
+                "reponse": "Je n'ai pas trouvé de fonction correspondante dans ce dépôt.",
+                "sources": [],
+                "outil": "expliquer_fonction",
+            }
+        sources = _normaliser_sources(extraits)
+        contexte = _formater_extraits(extraits)
+        message_utilisateur = (
+            f"Question : {question.strip()}\n\n"
+            f"Extraits de code disponibles :\n\n{contexte}"
+        )
+        texte_reponse, err = _appeler_groq(PROMPT_SYSTEME_EXPLAIN, message_utilisateur)
+        return {
+            "reponse": texte_reponse if not err and texte_reponse else (err or "Je n'ai pas trouvé."),
+            "sources": sources,
+            "outil": "expliquer_fonction",
+        }
+
+    resultat = expliquer_fonction(repo_id, nom_fonction)
+    extraits = resultat.get("extraits", [])
+    if not extraits:
+        return {
+            "reponse": f"Je n'ai pas trouvé la définition de la fonction `{nom_fonction}()` dans ce dépôt.",
+            "sources": [],
+            "outil": "expliquer_fonction",
+        }
+
+    sources = _normaliser_sources(extraits)
+    contexte = _formater_extraits(extraits)
+    message_utilisateur = (
+        f"Question : {question.strip()}\n"
+        f"Fonction ciblée : {nom_fonction}\n\n"
+        f"Extraits de code :\n\n{contexte}"
+    )
+
+    texte_reponse, err = _appeler_groq(PROMPT_SYSTEME_EXPLAIN, message_utilisateur)
+    if err or texte_reponse is None:
+        fichier = resultat.get("fichier") or "inconnu"
+        debut = resultat.get("start_line", 0)
+        fin = resultat.get("end_line", debut)
+        code = resultat.get("code", "")
+        texte_reponse = (
+            f"**Fonction `{nom_fonction}()` trouvée dans `{fichier}:{debut}-{fin}` :**\n\n"
+            f"```\n{code}\n```"
+        )
+
+    return {
+        "reponse": texte_reponse,
+        "sources": sources,
+        "outil": "expliquer_fonction",
+    }
+
+
 def _traiter_recherche(repo_id: str, question: str) -> dict:
     """Comportement par défaut : recherche sémantique via chercher_code puis réponse Groq."""
     extraits = chercher_code(repo_id, question, k=NB_EXTRAITS)
@@ -394,11 +556,15 @@ def repondre(repo_id: str, question: str) -> dict:
 
     outil = _detecter_intention(question)
 
-    if outil == "analyser_impact":
-        return _traiter_impact(repo_id, question)
-    if outil == "analyser_erreur":
-        return _traiter_erreur(repo_id, question)
     if outil == "suggerer_tests":
         return _traiter_tests(repo_id, question)
+    if outil == "analyser_erreur":
+        return _traiter_erreur(repo_id, question)
+    if outil == "analyser_qualite":
+        return _traiter_qualite(repo_id, question)
+    if outil == "analyser_impact":
+        return _traiter_impact(repo_id, question)
+    if outil == "expliquer_fonction":
+        return _traiter_explication(repo_id, question)
 
     return _traiter_recherche(repo_id, question)

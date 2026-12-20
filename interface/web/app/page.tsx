@@ -32,7 +32,37 @@ const OUTILS_AGENT = [
   "analyser_impact",
   "analyser_erreur",
   "suggerer_tests",
+  "expliquer_fonction",
+  "analyser_qualite",
 ];
+
+// Styles visuels du badge selon l'outil utilisé par l'agent
+const STYLES_OUTILS: Record<string, { badge: string; icone: string }> = {
+  chercher_code: {
+    badge: "border-cyan-500/40 bg-cyan-500/15 text-cyan-200",
+    icone: "text-cyan-400",
+  },
+  analyser_impact: {
+    badge: "border-blue-500/40 bg-blue-500/15 text-blue-200",
+    icone: "text-blue-400",
+  },
+  analyser_erreur: {
+    badge: "border-red-500/40 bg-red-500/15 text-red-300",
+    icone: "text-red-400",
+  },
+  suggerer_tests: {
+    badge: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+    icone: "text-emerald-400",
+  },
+  expliquer_fonction: {
+    badge: "border-violet-500/40 bg-violet-500/15 text-violet-300",
+    icone: "text-violet-400",
+  },
+  analyser_qualite: {
+    badge: "border-orange-500/40 bg-orange-500/15 text-orange-300",
+    icone: "text-orange-400",
+  },
+};
 
 // Représente la réponse JSON de POST /chat
 interface ChatResponse {
@@ -287,6 +317,26 @@ function IconeUpload({ className = "h-5 w-5" }: { className?: string }) {
       <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
       <polyline points="17 8 12 3 7 8" />
       <line x1="12" y1="3" x2="12" y2="15" />
+    </svg>
+  );
+}
+
+// Icône SVG triangle d'alerte pour le mode diagnostic d'erreur
+function IconeAlerte({ className = "h-5 w-5" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+      <line x1="12" y1="9" x2="12" y2="13" />
+      <line x1="12" y1="17" x2="12.01" y2="17" />
     </svg>
   );
 }
@@ -735,19 +785,43 @@ export default function Home() {
                 {nbSourcesCitees > 1 ? "s" : ""} citée
                 {nbSourcesCitees > 1 ? "s" : ""}
               </span>
-              {outilUtilise && (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/40 bg-gradient-to-r from-blue-500/15 to-cyan-500/15 px-3 py-1 font-mono text-[11px] font-medium text-cyan-200 backdrop-blur-md">
-                  <IconeOutil className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
-                  <span>Outil : {outilUtilise}</span>
-                </span>
-              )}
+              {outilUtilise && (() => {
+                const styleOutil =
+                  STYLES_OUTILS[outilUtilise] ?? STYLES_OUTILS.chercher_code;
+                return (
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-[11px] font-medium backdrop-blur-md ${styleOutil.badge}`}
+                  >
+                    <IconeOutil
+                      className={`h-3.5 w-3.5 shrink-0 ${styleOutil.icone}`}
+                    />
+                    <span>Outil : {outilUtilise}</span>
+                  </span>
+                );
+              })()}
             </div>
 
             {/* Card « Réponse de l'agent » */}
-            <article className="rounded-2xl border border-slate-700/50 bg-slate-900/65 p-6 shadow-2xl backdrop-blur-xl sm:p-7">
+            <article
+              className={`rounded-2xl border bg-slate-900/65 p-6 shadow-2xl backdrop-blur-xl sm:p-7 ${
+                outilUtilise === "analyser_erreur"
+                  ? "border-red-500/30"
+                  : "border-slate-700/50"
+              }`}
+            >
               <div className="mb-5 flex items-center gap-3 border-b border-slate-700/50 pb-4">
-                <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-blue-500/30 bg-blue-500/15 text-blue-400">
-                  <IconeGenius className="h-5 w-5" />
+                <div
+                  className={`flex h-9 w-9 items-center justify-center rounded-xl border ${
+                    outilUtilise === "analyser_erreur"
+                      ? "border-red-500/40 bg-red-500/15 text-orange-300"
+                      : "border-blue-500/30 bg-blue-500/15 text-blue-400"
+                  }`}
+                >
+                  {outilUtilise === "analyser_erreur" ? (
+                    <IconeAlerte className="h-5 w-5" />
+                  ) : (
+                    <IconeGenius className="h-5 w-5" />
+                  )}
                 </div>
                 <h2 className="text-base font-semibold text-slate-100">
                   Réponse de l&apos;agent
