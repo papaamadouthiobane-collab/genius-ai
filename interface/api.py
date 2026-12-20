@@ -137,6 +137,7 @@ def chat(payload: ChatRequest) -> dict[str, Any]:
     return {
         "reponse": str(resultat.get("reponse", "")),
         "sources": sources,
+        "outil": str(resultat.get("outil", "chercher_code")),
     }
 
 

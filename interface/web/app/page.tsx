@@ -27,10 +27,19 @@ interface Source {
   end_line: number;
 }
 
+// Liste des outils disponibles affichée en légende dans le footer
+const OUTILS_AGENT = [
+  "chercher_code",
+  "analyser_impact",
+  "analyser_erreur",
+  "suggerer_tests",
+];
+
 // Représente la réponse JSON de POST /chat
 interface ChatResponse {
   reponse: string;
   sources: Source[];
+  outil?: string;
 }
 
 // Compte combien de sources retournées sont réellement citées dans la réponse
@@ -237,10 +246,30 @@ function IconeCheck({ className = "h-4 w-4" }: { className?: string }) {
   );
 }
 
+// Icône SVG engrenage pour le badge de l'outil utilisé
+function IconeOutil({ className = "h-3.5 w-3.5" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+    </svg>
+  );
+}
+
 export default function Home() {
   const [question, setQuestion] = useState("");
   const [reponse, setReponse] = useState<string | null>(null);
   const [sources, setSources] = useState<Source[]>([]);
+  const [outilUtilise, setOutilUtilise] = useState<string | null>(null);
   const [chargement, setChargement] = useState(false);
   const [etapeAnalyse, setEtapeAnalyse] = useState(0);
   const [erreur, setErreur] = useState<string | null>(null);
@@ -279,6 +308,7 @@ export default function Home() {
     setErreur(null);
     setReponse(null);
     setSources([]);
+    setOutilUtilise(null);
 
     try {
       const res = await fetch(`${API_URL}/chat`, {
@@ -306,6 +336,7 @@ export default function Home() {
       const data = (await res.json()) as ChatResponse;
       setReponse(data.reponse);
       setSources(Array.isArray(data.sources) ? data.sources : []);
+      setOutilUtilise(data.outil ?? null);
     } catch (err) {
       const message =
         err instanceof Error
@@ -538,7 +569,7 @@ export default function Home() {
         {/* 3. Zone de réponse */}
         {reponse !== null && (
           <section className="animate-fade-in-up mt-6 space-y-3">
-            {/* Résumé métrique au-dessus de la réponse */}
+            {/* Résumé métrique et outil utilisé au-dessus de la réponse */}
             <div className="flex flex-wrap items-center gap-2 px-1 text-xs font-medium text-slate-400">
               <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-700/60 bg-slate-900/60 px-3 py-1 backdrop-blur-md">
                 <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
@@ -547,6 +578,12 @@ export default function Home() {
                 {nbSourcesCitees > 1 ? "s" : ""} citée
                 {nbSourcesCitees > 1 ? "s" : ""}
               </span>
+              {outilUtilise && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/40 bg-gradient-to-r from-blue-500/15 to-cyan-500/15 px-3 py-1 font-mono text-[11px] font-medium text-cyan-200 backdrop-blur-md">
+                  <IconeOutil className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                  <span>Outil : {outilUtilise}</span>
+                </span>
+              )}
             </div>
 
             {/* Card « Réponse de l'agent » */}
@@ -600,9 +637,19 @@ export default function Home() {
           </section>
         )}
 
-        {/* 5. Footer discret */}
-        <footer className="mt-auto pt-12 text-center text-xs text-slate-500">
-          GENIUS AI — Hackathon Agents IA ISI 2026
+        {/* 5. Footer discret avec légende des outils de l'agent */}
+        <footer className="mt-auto space-y-1.5 pt-12 text-center text-xs text-slate-500">
+          <p>GENIUS AI — Hackathon Agents IA ISI 2026</p>
+          <p className="font-mono text-[11px] text-slate-500/90">
+            {OUTILS_AGENT.map((outil, index) => (
+              <span key={outil}>
+                {index > 0 && <span className="mx-1.5 text-slate-600">·</span>}
+                <span className={outilUtilise === outil ? "text-cyan-400" : undefined}>
+                  {outil}
+                </span>
+              </span>
+            ))}
+          </p>
         </footer>
       </div>
 
