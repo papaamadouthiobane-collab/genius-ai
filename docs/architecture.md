@@ -46,3 +46,6 @@ agit sur un dépôt, observe, puis répond avec sources (`fichier:ligne`).
 - `repo_id` dynamique côté interface (state React)
 - Les 4 outils lisent `demo-repo-{repo_id}/` si le dossier existe, sinon `demo-repo/`
 - L'étudiant peut donc déposer son propre projet et poser ses questions
+
+| `expliquer_fonction` | Expliquer une fonction/méthode précise | « fonction », « méthode », « comment fonctionne » |
+| `analyser_qualite` | Évaluer la qualité du code (dette technique) | « qualité », « propre », « dette », « smell » |
