@@ -1,7 +1,7 @@
 "use client";
 
 import { Inter } from "next/font/google";
-import { FormEvent, ReactNode, useEffect, useState } from "react";
+import { FormEvent, ReactNode, useEffect, useRef, useState } from "react";
 
 // Police Inter chargée via next/font/google (fallback system-ui automatique)
 const inter = Inter({
@@ -18,6 +18,9 @@ const ETAPES_ANALYSE = [
   "2. Analyse des chunks…",
   "3. Génération de la réponse…",
 ];
+
+// Étapes affichées pendant l'upload et l'indexation d'un ZIP
+const ETAPES_UPLOAD = ["Envoi", "Extraction", "Indexation", "Prêt"];
 
 // Représente une source retournée par POST /chat
 interface Source {
@@ -36,31 +39,72 @@ const OUTILS_AGENT = [
   "analyser_qualite",
 ];
 
-// Styles visuels du badge selon l'outil utilisé par l'agent
-const STYLES_OUTILS: Record<string, { badge: string; icone: string }> = {
+// Styles visuels complets (badge, carte, titre, icône) selon l'outil utilisé par l'agent
+const STYLES_OUTILS: Record<
+  string,
+  {
+    titre: string;
+    titreCouleur: string;
+    carte: string;
+    badge: string;
+    icone: string;
+    iconeBox: string;
+    etapeBadge: string;
+  }
+> = {
   chercher_code: {
+    titre: "Réponse de l'agent",
+    titreCouleur: "text-cyan-400",
+    carte: "border-cyan-500/40 bg-slate-900/65",
     badge: "border-cyan-500/40 bg-cyan-500/15 text-cyan-200",
     icone: "text-cyan-400",
+    iconeBox: "border-cyan-500/35 bg-cyan-500/15 text-cyan-400",
+    etapeBadge: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
   },
   analyser_impact: {
+    titre: "Analyse d'impact",
+    titreCouleur: "text-blue-400",
+    carte: "border-blue-500/40 bg-slate-900/65",
     badge: "border-blue-500/40 bg-blue-500/15 text-blue-200",
     icone: "text-blue-400",
+    iconeBox: "border-blue-500/35 bg-blue-500/15 text-blue-400",
+    etapeBadge: "border-blue-500/40 bg-blue-500/15 text-blue-300",
   },
   analyser_erreur: {
+    titre: "Diagnostic d'erreur",
+    titreCouleur: "text-red-400",
+    carte: "border-red-500/40 bg-red-950/20",
     badge: "border-red-500/40 bg-red-500/15 text-red-300",
     icone: "text-red-400",
+    iconeBox: "border-red-500/40 bg-red-500/15 text-red-400",
+    etapeBadge: "border-red-500/40 bg-red-500/15 text-red-300",
   },
   suggerer_tests: {
+    titre: "Plan de tests",
+    titreCouleur: "text-emerald-400",
+    carte: "border-emerald-500/40 bg-slate-900/65",
     badge: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
     icone: "text-emerald-400",
+    iconeBox: "border-emerald-500/35 bg-emerald-500/15 text-emerald-400",
+    etapeBadge: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
   },
   expliquer_fonction: {
+    titre: "Explication de fonction",
+    titreCouleur: "text-violet-400",
+    carte: "border-violet-500/40 bg-slate-900/65",
     badge: "border-violet-500/40 bg-violet-500/15 text-violet-300",
     icone: "text-violet-400",
+    iconeBox: "border-violet-500/35 bg-violet-500/15 text-violet-400",
+    etapeBadge: "border-violet-500/40 bg-violet-500/15 text-violet-300",
   },
   analyser_qualite: {
+    titre: "Analyse de qualité",
+    titreCouleur: "text-orange-400",
+    carte: "border-orange-500/40 bg-slate-900/65",
     badge: "border-orange-500/40 bg-orange-500/15 text-orange-300",
     icone: "text-orange-400",
+    iconeBox: "border-orange-500/35 bg-orange-500/15 text-orange-400",
+    etapeBadge: "border-orange-500/40 bg-orange-500/15 text-orange-300",
   },
 };
 
@@ -75,6 +119,13 @@ interface ChatResponse {
 interface UploadResponse {
   repo_id: string;
   nb_fichiers: number;
+  nb_chunks: number;
+}
+
+// Représente la réponse JSON de GET /repo/{repo_id}/tree
+interface TreeResponse {
+  repo_id: string;
+  files: string[];
   nb_chunks: number;
 }
 
@@ -114,8 +165,14 @@ function rendreTexteEnLigne(texte: string, clePrefix: string): ReactNode[] {
   });
 }
 
-// Formate une réponse Markdown légère (blocs de code, listes, gras, inline code) sans HTML brut
-function ReponseFormatee({ texte }: { texte: string }) {
+// Formate une réponse Markdown légère (titres, blocs de code, puces, étapes numérotées) sans HTML brut
+function ReponseFormatee({
+  texte,
+  etapeBadgeClass,
+}: {
+  texte: string;
+  etapeBadgeClass: string;
+}) {
   const segments = texte.split(/(```[\s\S]*?```)/g);
 
   return (
@@ -175,10 +232,19 @@ function ReponseFormatee({ texte }: { texte: string }) {
             blocs.push(
               <ol
                 key={`ol-${segIdx}-${suffixe}`}
-                className="list-decimal space-y-1.5 pl-6 text-slate-200 marker:font-semibold marker:text-blue-400"
+                className="space-y-2.5 text-slate-200"
               >
                 {listeNumerotee.map((item, i) => (
-                  <li key={i}>{rendreTexteEnLigne(item, `ol-${segIdx}-${suffixe}-${i}`)}</li>
+                  <li key={i} className="flex items-start gap-3">
+                    <span
+                      className={`mt-0.5 inline-flex h-5 min-w-[1.25rem] shrink-0 items-center justify-center rounded-md border px-1.5 font-mono text-[11px] font-semibold ${etapeBadgeClass}`}
+                    >
+                      {i + 1}
+                    </span>
+                    <span className="flex-1">
+                      {rendreTexteEnLigne(item, `ol-${segIdx}-${suffixe}-${i}`)}
+                    </span>
+                  </li>
                 ))}
               </ol>
             );
@@ -190,6 +256,20 @@ function ReponseFormatee({ texte }: { texte: string }) {
           const trim = ligne.trim();
           if (!trim) {
             viderListes(idx);
+            return;
+          }
+
+          const matchTitre = trim.match(/^#{1,3}\s+(.*)$/);
+          if (matchTitre) {
+            viderListes(idx);
+            blocs.push(
+              <h3
+                key={`h-${segIdx}-${idx}`}
+                className="pt-1 text-base font-bold text-white"
+              >
+                {rendreTexteEnLigne(matchTitre[1], `h-${segIdx}-${idx}`)}
+              </h3>
+            );
             return;
           }
 
@@ -341,17 +421,46 @@ function IconeAlerte({ className = "h-5 w-5" }: { className?: string }) {
   );
 }
 
+// Icône SVG presse-papiers pour le bouton copier
+function IconeCopier({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </svg>
+  );
+}
+
 export default function Home() {
+  const inputZipRef = useRef<HTMLInputElement>(null);
   const [repoId, setRepoId] = useState("test1");
   const [uploadEnCours, setUploadEnCours] = useState(false);
+  const [etapeUpload, setEtapeUpload] = useState(0);
+  const [nomArchive, setNomArchive] = useState<string | null>(null);
   const [erreurUpload, setErreurUpload] = useState<string | null>(null);
   const [projetCharge, setProjetCharge] = useState<UploadResponse | null>(null);
   const [glisserActif, setGlisserActif] = useState(false);
+
+  // État du panneau d'arborescence du projet actif
+  const [treeOuvert, setTreeOuvert] = useState(false);
+  const [treeData, setTreeData] = useState<TreeResponse | null>(null);
+  const [chargementTree, setChargementTree] = useState(false);
+  const [erreurTree, setErreurTree] = useState<string | null>(null);
 
   const [question, setQuestion] = useState("");
   const [reponse, setReponse] = useState<string | null>(null);
   const [sources, setSources] = useState<Source[]>([]);
   const [outilUtilise, setOutilUtilise] = useState<string | null>(null);
+  const [copieEffectuee, setCopieEffectuee] = useState(false);
   const [chargement, setChargement] = useState(false);
   const [etapeAnalyse, setEtapeAnalyse] = useState(0);
   const [erreur, setErreur] = useState<string | null>(null);
@@ -375,6 +484,31 @@ export default function Home() {
     };
   }, [chargement]);
 
+  // Fait progresser visuellement les étapes Envoi → Extraction → Indexation pendant l'upload
+  useEffect(() => {
+    if (!uploadEnCours) return;
+
+    const timerExtraction = setTimeout(() => setEtapeUpload(1), 450);
+    const timerIndexation = setTimeout(() => setEtapeUpload(2), 1100);
+
+    return () => {
+      clearTimeout(timerExtraction);
+      clearTimeout(timerIndexation);
+    };
+  }, [uploadEnCours]);
+
+  // Copie le texte brut de la réponse dans le presse-papiers
+  const handleCopierReponse = async () => {
+    if (!reponse) return;
+    try {
+      await navigator.clipboard.writeText(reponse);
+      setCopieEffectuee(true);
+      setTimeout(() => setCopieEffectuee(false), 2000);
+    } catch {
+      // Ignore si l'accès au presse-papiers est refusé par le navigateur
+    }
+  };
+
   // Envoie la question à l'agent via POST /chat
   const handleAnalyser = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -391,6 +525,7 @@ export default function Home() {
     setReponse(null);
     setSources([]);
     setOutilUtilise(null);
+    setCopieEffectuee(false);
 
     try {
       const res = await fetch(`${API_URL}/chat`, {
@@ -438,6 +573,8 @@ export default function Home() {
     }
 
     setUploadEnCours(true);
+    setEtapeUpload(0);
+    setNomArchive(fichier.name);
     setErreurUpload(null);
 
     try {
@@ -463,8 +600,10 @@ export default function Home() {
       }
 
       const data = (await res.json()) as UploadResponse;
+      setEtapeUpload(3);
       setRepoId(data.repo_id);
       setProjetCharge(data);
+      setTreeData(null);
       setReponse(null);
       setSources([]);
       setOutilUtilise(null);
@@ -478,6 +617,40 @@ export default function Home() {
       setErreurUpload(message);
     } finally {
       setUploadEnCours(false);
+    }
+  };
+
+  // Charge l'arborescence du projet actif via GET /repo/{repoId}/tree
+  const handleVoirArborescence = async () => {
+    setTreeOuvert(true);
+    setChargementTree(true);
+    setErreurTree(null);
+
+    try {
+      const res = await fetch(`${API_URL}/repo/${repoId}/tree`);
+      if (!res.ok) {
+        let message = `Impossible de charger l'arborescence (${res.status}).`;
+        try {
+          const data = (await res.json()) as { detail?: string };
+          if (data.detail) {
+            message = data.detail;
+          }
+        } catch {
+          // Conserve le message par défaut si la réponse n'est pas en JSON
+        }
+        throw new Error(message);
+      }
+
+      const data = (await res.json()) as TreeResponse;
+      setTreeData(data);
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : "Erreur lors du chargement de l'arborescence.";
+      setErreurTree(message);
+    } finally {
+      setChargementTree(false);
     }
   };
 
@@ -605,78 +778,186 @@ export default function Home() {
           </p>
         </header>
 
-        {/* Zone d'upload de projet ZIP (drag & drop ou sélection) */}
+        {/* Zone d'upload professionnelle + Carte Projet actif */}
         <section
-          className="animate-fade-in-up mb-5"
+          className="animate-fade-in-up mb-5 space-y-3"
           style={{ animationDelay: "60ms" }}
         >
-          <label
-            onDragOver={(e) => {
-              e.preventDefault();
-              setGlisserActif(true);
-            }}
-            onDragLeave={() => setGlisserActif(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setGlisserActif(false);
-              const fichier = e.dataTransfer.files?.[0];
+          <input
+            ref={inputZipRef}
+            type="file"
+            accept=".zip"
+            disabled={uploadEnCours}
+            onChange={(e) => {
+              const fichier = e.target.files?.[0];
               if (fichier) void handleUploadZip(fichier);
+              e.target.value = "";
             }}
-            className={`flex cursor-pointer flex-col items-center justify-between gap-3 rounded-2xl border border-dashed px-5 py-4 backdrop-blur-xl transition sm:flex-row ${
-              glisserActif
-                ? "border-cyan-400 bg-cyan-500/15"
-                : "border-slate-700/60 bg-slate-900/50 hover:border-cyan-500/50 hover:bg-slate-900/70"
-            }`}
-          >
-            <input
-              type="file"
-              accept=".zip"
-              disabled={uploadEnCours}
-              onChange={(e) => {
-                const fichier = e.target.files?.[0];
-                if (fichier) void handleUploadZip(fichier);
-                e.target.value = "";
-              }}
-              className="hidden"
-            />
-            <div className="flex items-center gap-3 text-sm">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-cyan-500/30 bg-cyan-500/10 text-cyan-300">
-                <IconeUpload className="h-4 w-4" />
+            className="hidden"
+          />
+
+          {/* 1. Pendant l'upload : barre de progression + étapes */}
+          {uploadEnCours ? (
+            <div className="rounded-2xl border border-cyan-500/40 bg-slate-900/70 p-5 shadow-2xl backdrop-blur-xl">
+              <div className="mb-4 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <span className="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
+                  <div>
+                    <p className="text-sm font-semibold text-cyan-200">
+                      Analyse du projet en cours...
+                    </p>
+                    {nomArchive && (
+                      <p className="font-mono text-xs text-slate-400">{nomArchive}</p>
+                    )}
+                  </div>
+                </div>
+                <span className="rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-0.5 font-mono text-xs text-cyan-300">
+                  {Math.round(((etapeUpload + 1) / ETAPES_UPLOAD.length) * 100)}%
+                </span>
               </div>
-              <div>
-                <p className="font-medium text-slate-200">
-                  {uploadEnCours
-                    ? "Envoi et indexation du projet en cours..."
-                    : "Glisse un projet .zip ici ou clique pour importer"}
-                </p>
-                <p className="text-xs text-slate-400">
-                  Taille max : 50 Mo · Indexation automatique dans ChromaDB
-                </p>
+
+              {/* Barre de progression */}
+              <div className="mb-4 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-blue-500 to-cyan-400 transition-all duration-500"
+                  style={{
+                    width: `${((etapeUpload + 1) / ETAPES_UPLOAD.length) * 100}%`,
+                  }}
+                />
+              </div>
+
+              {/* Étapes : Envoi → Extraction → Indexation → Prêt */}
+              <div className="grid grid-cols-4 gap-2 text-center text-xs">
+                {ETAPES_UPLOAD.map((etape, idx) => {
+                  const terminee = idx < etapeUpload;
+                  const active = idx === etapeUpload;
+                  return (
+                    <div
+                      key={etape}
+                      className={`rounded-lg border px-2 py-1.5 transition ${
+                        terminee
+                          ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                          : active
+                            ? "border-cyan-400/50 bg-cyan-500/15 font-medium text-cyan-200"
+                            : "border-slate-800 bg-slate-950/50 text-slate-500"
+                      }`}
+                    >
+                      {etape}
+                    </div>
+                  );
+                })}
               </div>
             </div>
+          ) : projetCharge ? (
+            /* 2. Après upload : carte succès verte */
+            <div className="flex flex-col justify-between gap-4 rounded-2xl border border-emerald-500/40 bg-emerald-950/25 p-5 shadow-2xl backdrop-blur-xl sm:flex-row sm:items-center">
+              <div className="flex items-center gap-3.5">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-emerald-400/40 bg-emerald-500/20 text-emerald-300">
+                  <IconeCheck className="h-5 w-5" />
+                </div>
+                <div>
+                  <p className="text-sm font-semibold text-emerald-200">
+                    {nomArchive ?? projetCharge.repo_id}
+                  </p>
+                  <p className="mt-0.5 font-mono text-xs text-emerald-300/80">
+                    {projetCharge.nb_fichiers} fichier{projetCharge.nb_fichiers > 1 ? "s" : ""} ·{" "}
+                    {projetCharge.nb_chunks} chunk{projetCharge.nb_chunks > 1 ? "s" : ""} indexé
+                    {projetCharge.nb_chunks > 1 ? "s" : ""}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => inputZipRef.current?.click()}
+                className="shrink-0 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-4 py-2 text-xs font-medium text-emerald-200 transition hover:border-emerald-400 hover:bg-emerald-500/25"
+              >
+                Remplacer le projet
+              </button>
+            </div>
+          ) : (
+            /* 3. État initial : carte dédiée drag & drop */
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setGlisserActif(true);
+              }}
+              onDragLeave={() => setGlisserActif(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setGlisserActif(false);
+                const fichier = e.dataTransfer.files?.[0];
+                if (fichier) void handleUploadZip(fichier);
+              }}
+              onClick={() => inputZipRef.current?.click()}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  inputZipRef.current?.click();
+                }
+              }}
+              className={`flex cursor-pointer flex-col justify-between gap-4 rounded-2xl border-2 border-dashed p-5 shadow-2xl backdrop-blur-xl transition sm:flex-row sm:items-center ${
+                glisserActif
+                  ? "animate-pulse border-cyan-400 bg-cyan-500/15"
+                  : "border-slate-700/60 bg-slate-900/60 hover:border-cyan-500/50 hover:bg-slate-900/75"
+              }`}
+            >
+              <div className="flex items-center gap-4">
+                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-blue-500 to-cyan-500 text-white shadow-lg shadow-cyan-500/25">
+                  <IconeUpload className="h-5 w-5" />
+                </div>
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-100">
+                    Déposer un projet
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-400">
+                    Archive .zip · max 50 Mo · indexation automatique
+                  </p>
+                </div>
+              </div>
 
-            {uploadEnCours ? (
-              <span className="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
-            ) : projetCharge ? (
-              <span className="inline-flex items-center gap-2 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 font-mono text-xs text-emerald-300">
-                Projet chargé : {projetCharge.repo_id} ({projetCharge.nb_fichiers} fichiers)
-              </span>
-            ) : (
-              <span className="rounded-xl border border-slate-700/70 bg-slate-950/60 px-3 py-1.5 font-mono text-xs text-slate-300">
-                Dépôt actif : {repoId}
-              </span>
-            )}
-          </label>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  inputZipRef.current?.click();
+                }}
+                className="shrink-0 rounded-xl border border-slate-600/70 bg-slate-800/80 px-4 py-2 text-xs font-medium text-slate-200 transition hover:border-cyan-400/60 hover:bg-slate-800 hover:text-cyan-200"
+              >
+                Choisir un fichier .zip
+              </button>
+            </div>
+          )}
 
           {erreurUpload && (
             <div
               role="alert"
-              className="mt-3 rounded-xl border border-red-500/40 bg-red-950/60 px-4 py-2.5 text-xs text-red-200"
+              className="rounded-xl border border-red-500/40 bg-red-950/60 px-4 py-2.5 text-xs text-red-200"
             >
               <strong className="font-semibold text-red-300">Erreur upload :</strong>{" "}
               {erreurUpload}
             </div>
           )}
+
+          {/* 4. Carte « Projet actif » avec repo_id + bouton « Voir l'arborescence » */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-700/50 bg-slate-900/55 px-5 py-3 shadow-lg backdrop-blur-xl">
+            <div className="flex items-center gap-2.5 text-xs">
+              <span className="h-2 w-2 rounded-full bg-cyan-400" />
+              <span className="text-slate-400">Projet actif :</span>
+              <span className="rounded-lg border border-slate-700/70 bg-slate-950/70 px-2.5 py-1 font-mono font-medium text-cyan-300">
+                {repoId}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleVoirArborescence()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-950/60 px-3.5 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-400/60 hover:bg-slate-800 hover:text-cyan-200"
+            >
+              <IconeFichier className="h-3.5 w-3.5 text-cyan-400" />
+              <span>Voir l&apos;arborescence</span>
+            </button>
+          </div>
         </section>
 
         {/* 2. Barre de question */}
@@ -801,70 +1082,93 @@ export default function Home() {
               })()}
             </div>
 
-            {/* Card « Réponse de l'agent » */}
-            <article
-              className={`rounded-2xl border bg-slate-900/65 p-6 shadow-2xl backdrop-blur-xl sm:p-7 ${
-                outilUtilise === "analyser_erreur"
-                  ? "border-red-500/30"
-                  : "border-slate-700/50"
-              }`}
-            >
-              <div className="mb-5 flex items-center gap-3 border-b border-slate-700/50 pb-4">
-                <div
-                  className={`flex h-9 w-9 items-center justify-center rounded-xl border ${
-                    outilUtilise === "analyser_erreur"
-                      ? "border-red-500/40 bg-red-500/15 text-orange-300"
-                      : "border-blue-500/30 bg-blue-500/15 text-blue-400"
-                  }`}
+            {/* Card réponse stylisée selon l'outil utilisé */}
+            {(() => {
+              const styleOutil =
+                (outilUtilise && STYLES_OUTILS[outilUtilise]) ||
+                STYLES_OUTILS.chercher_code;
+
+              return (
+                <article
+                  className={`rounded-2xl border p-6 shadow-2xl backdrop-blur-xl sm:p-7 ${styleOutil.carte}`}
                 >
-                  {outilUtilise === "analyser_erreur" ? (
-                    <IconeAlerte className="h-5 w-5" />
-                  ) : (
-                    <IconeGenius className="h-5 w-5" />
-                  )}
-                </div>
-                <h2 className="text-base font-semibold text-slate-100">
-                  Réponse de l&apos;agent
-                </h2>
-              </div>
+                  <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-slate-700/50 pb-4">
+                    <div className="flex items-center gap-3">
+                      <div
+                        className={`flex h-9 w-9 items-center justify-center rounded-xl border ${styleOutil.iconeBox}`}
+                      >
+                        {outilUtilise === "analyser_erreur" ? (
+                          <IconeAlerte className="h-5 w-5" />
+                        ) : (
+                          <IconeGenius className="h-5 w-5" />
+                        )}
+                      </div>
+                      <h2 className={`text-base font-semibold ${styleOutil.titreCouleur}`}>
+                        {styleOutil.titre}
+                      </h2>
+                    </div>
 
-              <ReponseFormatee texte={reponse} />
-
-              {/* Section « Sources » avec apparition progressive (stagger 100ms) */}
-              {sources.length > 0 && (
-                <div className="mt-7 border-t border-slate-700/50 pt-5">
-                  <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                    Sources
-                  </h3>
-                  <div className="flex flex-wrap gap-2.5">
-                    {sources.map((source, index) => {
-                      const label = `${source.file}:${source.start_line}-${source.end_line}`;
-                      const estActive =
-                        sourceActive?.file === source.file &&
-                        sourceActive?.start_line === source.start_line &&
-                        sourceActive?.end_line === source.end_line;
-
-                      return (
-                        <button
-                          key={`${label}-${index}`}
-                          type="button"
-                          onClick={() => handleOuvrirSource(source)}
-                          style={{ animationDelay: `${index * 100}ms` }}
-                          className={`animate-fade-in-up inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 font-mono text-xs transition duration-200 hover:scale-105 hover:border-blue-400 ${
-                            estActive
-                              ? "border-blue-400 bg-blue-500/25 text-cyan-200 shadow-lg shadow-blue-500/20"
-                              : "border-slate-700/70 bg-slate-950/60 text-blue-300 hover:bg-slate-800/80"
-                          }`}
-                        >
-                          <IconeFichier className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
-                          <span>{label}</span>
-                        </button>
-                      );
-                    })}
+                    <button
+                      type="button"
+                      onClick={() => void handleCopierReponse()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-slate-500 hover:bg-slate-800 hover:text-white"
+                    >
+                      {copieEffectuee ? (
+                        <>
+                          <IconeCheck className="h-3.5 w-3.5 text-emerald-400" />
+                          <span className="text-emerald-300">Copié !</span>
+                        </>
+                      ) : (
+                        <>
+                          <IconeCopier className="h-3.5 w-3.5 text-slate-400" />
+                          <span>Copier la réponse</span>
+                        </>
+                      )}
+                    </button>
                   </div>
-                </div>
-              )}
-            </article>
+
+                  <ReponseFormatee
+                    texte={reponse}
+                    etapeBadgeClass={styleOutil.etapeBadge}
+                  />
+
+                  {/* Section « Sources » avec apparition progressive (stagger 100ms) */}
+                  {sources.length > 0 && (
+                    <div className="mt-7 border-t border-slate-700/50 pt-5">
+                      <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">
+                        Sources
+                      </h3>
+                      <div className="flex flex-wrap gap-2.5">
+                        {sources.map((source, index) => {
+                          const label = `${source.file}:${source.start_line}-${source.end_line}`;
+                          const estActive =
+                            sourceActive?.file === source.file &&
+                            sourceActive?.start_line === source.start_line &&
+                            sourceActive?.end_line === source.end_line;
+
+                          return (
+                            <button
+                              key={`${label}-${index}`}
+                              type="button"
+                              onClick={() => handleOuvrirSource(source)}
+                              style={{ animationDelay: `${index * 100}ms` }}
+                              className={`animate-fade-in-up inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 font-mono text-xs transition duration-200 hover:scale-105 hover:border-blue-400 ${
+                                estActive
+                                  ? "border-blue-400 bg-blue-500/25 text-cyan-200 shadow-lg shadow-blue-500/20"
+                                  : "border-slate-700/70 bg-slate-950/60 text-blue-300 hover:bg-slate-800/80"
+                              }`}
+                            >
+                              <IconeFichier className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                              <span>{label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </article>
+              );
+            })()}
           </section>
         )}
 
@@ -981,6 +1285,86 @@ export default function Home() {
                     })}
                   </code>
                 </pre>
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* Panneau latéral d'arborescence du projet actif (GET /repo/{repoId}/tree) */}
+      {treeOuvert && (
+        <div className="fixed inset-0 z-50 flex justify-end">
+          <div
+            onClick={() => setTreeOuvert(false)}
+            aria-hidden="true"
+            className="absolute inset-0 bg-slate-950/60 backdrop-blur-sm transition-opacity duration-300"
+          />
+
+          <aside
+            role="dialog"
+            aria-label={`Arborescence de ${repoId}`}
+            className="animate-slide-in-right relative z-10 flex h-full w-full max-w-xl flex-col border-l border-slate-700/60 bg-slate-950/95 shadow-2xl backdrop-blur-xl"
+          >
+            <div className="flex items-center justify-between gap-4 border-b border-slate-800 px-5 py-4">
+              <div className="min-w-0">
+                <p className="font-mono text-sm font-semibold text-cyan-300">
+                  Arborescence · {repoId}
+                </p>
+                {treeData && (
+                  <p className="text-xs text-slate-400">
+                    {treeData.files.length} fichier{treeData.files.length > 1 ? "s" : ""} ·{" "}
+                    {treeData.nb_chunks} chunk{treeData.nb_chunks > 1 ? "s" : ""}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setTreeOuvert(false)}
+                className="shrink-0 rounded-xl border border-slate-700/70 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:bg-slate-800 hover:text-white"
+              >
+                Fermer
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-auto p-4">
+              {chargementTree && (
+                <div className="flex items-center gap-3 p-2 text-sm text-cyan-300">
+                  <span className="h-4 w-4 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
+                  <span>Chargement de l&apos;arborescence...</span>
+                </div>
+              )}
+
+              {erreurTree && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-red-500/40 bg-red-950/60 px-4 py-3 text-xs text-red-200"
+                >
+                  {erreurTree}
+                </div>
+              )}
+
+              {!chargementTree && !erreurTree && treeData && (
+                <ul className="space-y-1 font-mono text-xs">
+                  {treeData.files.map((chemin) => (
+                    <li key={chemin}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTreeOuvert(false);
+                          void handleOuvrirSource({
+                            file: chemin,
+                            start_line: 1,
+                            end_line: 1,
+                          });
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-slate-300 transition hover:bg-slate-800/80 hover:text-cyan-300"
+                      >
+                        <IconeFichier className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                        <span className="truncate">{chemin}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
               )}
             </div>
           </aside>
