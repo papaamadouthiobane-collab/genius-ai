@@ -55,7 +55,7 @@ const STYLES_OUTILS: Record<
   chercher_code: {
     titre: "Réponse de l'agent",
     titreCouleur: "text-cyan-400",
-    carte: "border-cyan-500/40 bg-slate-900/65",
+    carte: "border-slate-700/60 border-l-4 border-l-cyan-400 bg-slate-900/80",
     badge: "border-cyan-500/40 bg-cyan-500/15 text-cyan-200",
     icone: "text-cyan-400",
     iconeBox: "border-cyan-500/35 bg-cyan-500/15 text-cyan-400",
@@ -64,7 +64,7 @@ const STYLES_OUTILS: Record<
   analyser_impact: {
     titre: "Analyse d'impact",
     titreCouleur: "text-blue-400",
-    carte: "border-blue-500/40 bg-slate-900/65",
+    carte: "border-slate-700/60 border-l-4 border-l-blue-400 bg-slate-900/80",
     badge: "border-blue-500/40 bg-blue-500/15 text-blue-200",
     icone: "text-blue-400",
     iconeBox: "border-blue-500/35 bg-blue-500/15 text-blue-400",
@@ -73,7 +73,7 @@ const STYLES_OUTILS: Record<
   analyser_erreur: {
     titre: "Diagnostic d'erreur",
     titreCouleur: "text-red-400",
-    carte: "border-red-500/40 bg-red-950/20",
+    carte: "border-red-500/40 border-l-4 border-l-red-400 bg-red-950/20",
     badge: "border-red-500/40 bg-red-500/15 text-red-300",
     icone: "text-red-400",
     iconeBox: "border-red-500/40 bg-red-500/15 text-red-400",
@@ -82,7 +82,7 @@ const STYLES_OUTILS: Record<
   suggerer_tests: {
     titre: "Plan de tests",
     titreCouleur: "text-emerald-400",
-    carte: "border-emerald-500/40 bg-slate-900/65",
+    carte: "border-slate-700/60 border-l-4 border-l-emerald-400 bg-slate-900/80",
     badge: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
     icone: "text-emerald-400",
     iconeBox: "border-emerald-500/35 bg-emerald-500/15 text-emerald-400",
@@ -91,7 +91,7 @@ const STYLES_OUTILS: Record<
   expliquer_fonction: {
     titre: "Explication de fonction",
     titreCouleur: "text-violet-400",
-    carte: "border-violet-500/40 bg-slate-900/65",
+    carte: "border-slate-700/60 border-l-4 border-l-violet-400 bg-slate-900/80",
     badge: "border-violet-500/40 bg-violet-500/15 text-violet-300",
     icone: "text-violet-400",
     iconeBox: "border-violet-500/35 bg-violet-500/15 text-violet-400",
@@ -100,7 +100,7 @@ const STYLES_OUTILS: Record<
   analyser_qualite: {
     titre: "Analyse de qualité",
     titreCouleur: "text-orange-400",
-    carte: "border-orange-500/40 bg-slate-900/65",
+    carte: "border-slate-700/60 border-l-4 border-l-orange-400 bg-slate-900/80",
     badge: "border-orange-500/40 bg-orange-500/15 text-orange-300",
     icone: "text-orange-400",
     iconeBox: "border-orange-500/35 bg-orange-500/15 text-orange-400",
@@ -176,7 +176,7 @@ function ReponseFormatee({
   const segments = texte.split(/(```[\s\S]*?```)/g);
 
   return (
-    <div className="space-y-4 text-[15px] leading-relaxed text-slate-200">
+    <div className="space-y-5 text-[15px] leading-7 text-slate-100">
       {segments.map((segment, segIdx) => {
         // Bloc de code délimité par triple backticks
         if (segment.startsWith("```") && segment.endsWith("```")) {
@@ -219,7 +219,7 @@ function ReponseFormatee({
             blocs.push(
               <ul
                 key={`ul-${segIdx}-${suffixe}`}
-                className="list-disc space-y-1.5 pl-6 text-slate-200 marker:text-cyan-400"
+                className="list-disc space-y-2.5 pl-6 text-slate-100 marker:text-cyan-400"
               >
                 {listePuces.map((item, i) => (
                   <li key={i}>{rendreTexteEnLigne(item, `ul-${segIdx}-${suffixe}-${i}`)}</li>
@@ -232,12 +232,12 @@ function ReponseFormatee({
             blocs.push(
               <ol
                 key={`ol-${segIdx}-${suffixe}`}
-                className="space-y-2.5 text-slate-200"
+                className="space-y-3 text-slate-100"
               >
                 {listeNumerotee.map((item, i) => (
                   <li key={i} className="flex items-start gap-3">
                     <span
-                      className={`mt-0.5 inline-flex h-5 min-w-[1.25rem] shrink-0 items-center justify-center rounded-md border px-1.5 font-mono text-[11px] font-semibold ${etapeBadgeClass}`}
+                      className={`mt-1 inline-flex h-5 min-w-[1.25rem] shrink-0 items-center justify-center rounded-md border px-1.5 font-mono text-[11px] font-semibold ${etapeBadgeClass}`}
                     >
                       {i + 1}
                     </span>
@@ -265,9 +265,23 @@ function ReponseFormatee({
             blocs.push(
               <h3
                 key={`h-${segIdx}-${idx}`}
-                className="pt-1 text-base font-bold text-white"
+                className="pt-2 text-[18px] font-bold leading-snug text-white"
               >
                 {rendreTexteEnLigne(matchTitre[1], `h-${segIdx}-${idx}`)}
+              </h3>
+            );
+            return;
+          }
+
+          const matchTitreGras = trim.match(/^\*\*([^*]+)\*\*$/);
+          if (matchTitreGras) {
+            viderListes(idx);
+            blocs.push(
+              <h3
+                key={`hb-${segIdx}-${idx}`}
+                className="pt-2 text-[18px] font-bold leading-snug text-white"
+              >
+                {matchTitreGras[1]}
               </h3>
             );
             return;
@@ -1103,7 +1117,7 @@ export default function Home() {
                           <IconeGenius className="h-5 w-5" />
                         )}
                       </div>
-                      <h2 className={`text-base font-semibold ${styleOutil.titreCouleur}`}>
+                      <h2 className={`text-[18px] font-bold ${styleOutil.titreCouleur}`}>
                         {styleOutil.titre}
                       </h2>
                     </div>
@@ -1152,14 +1166,20 @@ export default function Home() {
                               type="button"
                               onClick={() => handleOuvrirSource(source)}
                               style={{ animationDelay: `${index * 100}ms` }}
-                              className={`animate-fade-in-up inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 font-mono text-xs transition duration-200 hover:scale-105 hover:border-blue-400 ${
+                              className={`animate-fade-in-up inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 font-mono text-xs transition duration-200 hover:scale-105 hover:border-cyan-400 ${
                                 estActive
-                                  ? "border-blue-400 bg-blue-500/25 text-cyan-200 shadow-lg shadow-blue-500/20"
-                                  : "border-slate-700/70 bg-slate-950/60 text-blue-300 hover:bg-slate-800/80"
+                                  ? "border-cyan-400 bg-blue-500/25 text-cyan-200 shadow-lg shadow-blue-500/20"
+                                  : "border-slate-700/70 bg-slate-950/60 text-slate-200 hover:bg-slate-800/80"
                               }`}
                             >
                               <IconeFichier className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
-                              <span>{label}</span>
+                              <span>{source.file}</span>
+                              <span className="rounded-md border border-slate-700/70 bg-slate-900/80 px-1.5 py-0.5 text-[11px] text-cyan-300">
+                                L.{source.start_line}
+                                {source.end_line !== source.start_line
+                                  ? `-${source.end_line}`
+                                  : ""}
+                              </span>
                             </button>
                           );
                         })}
