@@ -165,7 +165,68 @@ function rendreTexteEnLigne(texte: string, clePrefix: string): ReactNode[] {
   });
 }
 
-// Formate une réponse Markdown légère (titres, blocs de code, puces, étapes numérotées) sans HTML brut
+// Normalise un bloc de code (gère aussi les \n littéraux parfois renvoyés par le LLM)
+function nettoyerBlocCode(interieur: string): { langage: string; code: string } {
+  let texte = interieur;
+  if (!texte.includes("\n") && texte.includes("\\n")) {
+    texte = texte.replace(/\\n/g, "\n").replace(/\\t/g, "  ").replace(/\\"/g, '"');
+  }
+
+  const premiereLigneFin = texte.indexOf("\n");
+  const premiereLigne =
+    premiereLigneFin !== -1 ? texte.slice(0, premiereLigneFin).trim() : "";
+  const estLangage = /^[a-zA-Z0-9_+-]{1,20}$/.test(premiereLigne);
+
+  if (premiereLigneFin !== -1 && estLangage) {
+    return {
+      langage: premiereLigne,
+      code: texte.slice(premiereLigneFin + 1).replace(/\n$/, ""),
+    };
+  }
+
+  return {
+    langage: "",
+    code: texte.replace(/^\n/, "").replace(/\n$/, ""),
+  };
+}
+
+// Découpe une ligne Markdown de tableau "| a | b |" en ignorant les "|" dans les backticks
+function splitLigneTableau(ligne: string): string[] | null {
+  const trim = ligne.trim();
+  if (!trim.startsWith("|")) return null;
+
+  const cellules: string[] = [];
+  let courant = "";
+  let dansBackticks = false;
+
+  for (let i = 1; i < trim.length; i++) {
+    const ch = trim[i];
+    if (ch === "`") {
+      dansBackticks = !dansBackticks;
+      courant += ch;
+    } else if (ch === "|" && !dansBackticks) {
+      cellules.push(courant.trim());
+      courant = "";
+    } else {
+      courant += ch;
+    }
+  }
+
+  if (courant.trim() !== "") {
+    cellules.push(courant.trim());
+  }
+
+  return cellules.length >= 2 ? cellules : null;
+}
+
+// Détecte une ligne séparatrice de tableau Markdown (ex: |---|---|---|)
+function estSeparateurTableau(ligne: string): boolean {
+  const cellules = splitLigneTableau(ligne);
+  if (!cellules) return false;
+  return cellules.every((c) => /^:?-{2,}:?$/.test(c.replace(/\s+/g, "")));
+}
+
+// Formate une réponse Markdown (titres, tableaux en cartes lisibles, blocs de code, puces, étapes)
 function ReponseFormatee({
   texte,
   etapeBadgeClass,
@@ -173,42 +234,35 @@ function ReponseFormatee({
   texte: string;
   etapeBadgeClass: string;
 }) {
-  const segments = texte.split(/(```[\s\S]*?```)/g);
+  // Remplace les balises <br> littérales par de vrais sauts de ligne
+  const texteNormalise = texte.replace(/<br\s*\/?>/gi, "\n");
+  const segments = texteNormalise.split(/(```[\s\S]*?```)/g);
 
   return (
     <div className="space-y-5 text-[15px] leading-7 text-slate-100">
       {segments.map((segment, segIdx) => {
         // Bloc de code délimité par triple backticks
         if (segment.startsWith("```") && segment.endsWith("```")) {
-          const interieur = segment.slice(3, -3);
-          const premiereLigneFin = interieur.indexOf("\n");
-          const langage =
-            premiereLigneFin !== -1
-              ? interieur.slice(0, premiereLigneFin).trim()
-              : "";
-          const code =
-            premiereLigneFin !== -1
-              ? interieur.slice(premiereLigneFin + 1)
-              : interieur;
+          const { langage, code } = nettoyerBlocCode(segment.slice(3, -3));
 
           return (
             <div
               key={`code-${segIdx}`}
-              className="overflow-hidden rounded-xl border border-slate-700/60 bg-slate-950/90"
+              className="overflow-hidden rounded-xl border border-slate-700/70 bg-slate-950/95 shadow-inner"
             >
               {langage && (
-                <div className="border-b border-slate-800 px-3 py-1.5 font-mono text-xs text-slate-400">
+                <div className="border-b border-slate-800 bg-slate-900/70 px-3.5 py-1.5 font-mono text-xs font-medium uppercase tracking-wider text-cyan-300/80">
                   {langage}
                 </div>
               )}
               <pre className="overflow-x-auto p-4 font-mono text-xs leading-6 text-cyan-100">
-                <code>{code.replace(/\n$/, "")}</code>
+                <code>{code}</code>
               </pre>
             </div>
           );
         }
 
-        // Découpe le texte hors code en lignes pour gérer listes et paragraphes
+        // Découpe le texte hors code en lignes pour gérer tableaux, titres, listes et paragraphes
         const lignes = segment.split(/\r?\n/);
         const blocs: ReactNode[] = [];
         let listePuces: string[] = [];
@@ -252,11 +306,125 @@ function ReponseFormatee({
           }
         };
 
-        lignes.forEach((ligne, idx) => {
-          const trim = ligne.trim();
+        for (let idx = 0; idx < lignes.length; idx++) {
+          const trim = lignes[idx].trim();
           if (!trim) {
             viderListes(idx);
-            return;
+            continue;
+          }
+
+          // Détection d'un tableau Markdown (en-tête + séparateur |---|)
+          if (
+            trim.startsWith("|") &&
+            idx + 1 < lignes.length &&
+            estSeparateurTableau(lignes[idx + 1])
+          ) {
+            viderListes(idx);
+            const entetes = splitLigneTableau(trim) ?? [];
+            const lignesTableau: string[][] = [];
+            let j = idx + 2;
+
+            while (j < lignes.length) {
+              const ligneTab = lignes[j].trim();
+              if (!ligneTab) break;
+              const parsed = splitLigneTableau(ligneTab);
+              if (parsed) {
+                lignesTableau.push(parsed);
+                j++;
+              } else if (lignesTableau.length > 0 && !ligneTab.startsWith("#")) {
+                // Rattache une ligne de continuation à la dernière cellule
+                const derniere = lignesTableau[lignesTableau.length - 1];
+                derniere[derniere.length - 1] += `\n${ligneTab}`;
+                j++;
+              } else {
+                break;
+              }
+            }
+
+            blocs.push(
+              <div key={`tbl-${segIdx}-${idx}`} className="space-y-3.5">
+                {lignesTableau.map((cellules, rowIdx) => {
+                  const titreLigne = cellules[0] ?? "";
+                  const aColonneLignes =
+                    entetes[1]?.toLowerCase().includes("ligne") && cellules[1];
+                  const indexDebutDetails = aColonneLignes ? 2 : 1;
+
+                  return (
+                    <div
+                      key={`row-${rowIdx}`}
+                      className="rounded-xl border border-slate-700/70 bg-slate-950/60 p-4 shadow-sm"
+                    >
+                      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+                        <span className="font-mono text-sm font-semibold text-cyan-300">
+                          {rendreTexteEnLigne(titreLigne, `tbl-t-${segIdx}-${idx}-${rowIdx}`)}
+                        </span>
+                        {aColonneLignes && (
+                          <span className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-xs text-slate-300">
+                            Lignes {cellules[1]}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="space-y-3">
+                        {cellules.slice(indexDebutDetails).map((cellule, colOffset) => {
+                          const colIdx = indexDebutDetails + colOffset;
+                          const labelCol = entetes[colIdx] || `Détail ${colOffset + 1}`;
+                          if (!cellule) return null;
+
+                          const sousLignes = cellule
+                            .split("\n")
+                            .map((l) => l.trim())
+                            .filter(Boolean);
+
+                          return (
+                            <div key={`col-${colIdx}`} className="space-y-1.5">
+                              <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                                {labelCol}
+                              </p>
+                              <div className="space-y-1.5 text-[14px] leading-6 text-slate-100">
+                                {sousLignes.map((sl, slIdx) => {
+                                  const matchSousPuce = sl.match(/^[-*]\s+(.*)$/);
+                                  if (matchSousPuce) {
+                                    return (
+                                      <div key={slIdx} className="flex items-start gap-2 pl-2">
+                                        <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400" />
+                                        <span>
+                                          {rendreTexteEnLigne(
+                                            matchSousPuce[1],
+                                            `tbl-c-${segIdx}-${idx}-${rowIdx}-${colIdx}-${slIdx}`
+                                          )}
+                                        </span>
+                                      </div>
+                                    );
+                                  }
+                                  return (
+                                    <p key={slIdx}>
+                                      {rendreTexteEnLigne(
+                                        sl,
+                                        `tbl-p-${segIdx}-${idx}-${rowIdx}-${colIdx}-${slIdx}`
+                                      )}
+                                    </p>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+
+            idx = j - 1;
+            continue;
+          }
+
+          // Ignore les lignes orphelines qui ne sont qu'un "|" isolé
+          if (trim === "|") {
+            viderListes(idx);
+            continue;
           }
 
           const matchTitre = trim.match(/^#{1,3}\s+(.*)$/);
@@ -270,7 +438,7 @@ function ReponseFormatee({
                 {rendreTexteEnLigne(matchTitre[1], `h-${segIdx}-${idx}`)}
               </h3>
             );
-            return;
+            continue;
           }
 
           const matchTitreGras = trim.match(/^\*\*([^*]+)\*\*$/);
@@ -284,21 +452,21 @@ function ReponseFormatee({
                 {matchTitreGras[1]}
               </h3>
             );
-            return;
+            continue;
           }
 
           const matchPuce = trim.match(/^[-*]\s+(.*)$/);
           if (matchPuce) {
             if (listeNumerotee.length > 0) viderListes(idx);
             listePuces.push(matchPuce[1]);
-            return;
+            continue;
           }
 
           const matchNum = trim.match(/^\d+\.\s+(.*)$/);
           if (matchNum) {
             if (listePuces.length > 0) viderListes(idx);
             listeNumerotee.push(matchNum[1]);
-            return;
+            continue;
           }
 
           viderListes(idx);
@@ -307,7 +475,7 @@ function ReponseFormatee({
               {rendreTexteEnLigne(trim, `p-${segIdx}-${idx}`)}
             </p>
           );
-        });
+        }
 
         viderListes(lignes.length);
 
