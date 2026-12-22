@@ -27,6 +27,8 @@ interface Source {
   file: string;
   start_line: number;
   end_line: number;
+  outil?: string;
+  erreur?: boolean;
 }
 
 // Liste des outils disponibles affichée en légende dans le footer
@@ -73,7 +75,7 @@ const STYLES_OUTILS: Record<
   analyser_erreur: {
     titre: "Diagnostic d'erreur",
     titreCouleur: "text-red-400",
-    carte: "border-red-500/40 border-l-4 border-l-red-400 bg-red-950/20",
+    carte: "border-red-500/40 border-l-4 border-l-red-500 bg-red-950/30",
     badge: "border-red-500/40 bg-red-500/15 text-red-300",
     icone: "text-red-400",
     iconeBox: "border-red-500/40 bg-red-500/15 text-red-400",
@@ -838,7 +840,12 @@ export default function Home() {
 
   // Ouvre le panneau latéral et charge le fichier via GET /repo/{repoId}/file?path=...
   const handleOuvrirSource = async (source: Source) => {
-    setSourceActive(source);
+    const outilSource = source.outil ?? outilUtilise ?? undefined;
+    setSourceActive({
+      ...source,
+      outil: outilSource,
+      erreur: source.erreur ?? outilSource === "analyser_erreur",
+    });
     setChargementFichier(true);
     setErreurFichier(null);
     setContenuFichier("");
@@ -1452,20 +1459,29 @@ export default function Home() {
                       const estSurlignee =
                         numeroLigne >= sourceActive.start_line &&
                         numeroLigne <= sourceActive.end_line;
+                      const estErreur =
+                        sourceActive.outil === "analyser_erreur" ||
+                        sourceActive.erreur === true;
 
                       return (
                         <div
                           key={numeroLigne}
                           className={`flex rounded-sm px-2 transition-colors duration-300 ${
                             estSurlignee
-                              ? "border-l-2 border-cyan-400 bg-blue-500/20 hover:bg-blue-500/30"
+                              ? estErreur
+                                ? "border-l-2 border-l-red-500 bg-red-500/20 hover:bg-red-500/30"
+                                : "border-l-2 border-cyan-400 bg-blue-500/15 hover:bg-blue-500/25"
                               : "border-l-2 border-transparent hover:bg-slate-900/70"
                           }`}
                         >
                           <span className="mr-4 w-10 shrink-0 select-none text-right text-slate-500">
                             {numeroLigne}
                           </span>
-                          <span className="whitespace-pre text-slate-200">
+                          <span
+                            className={`whitespace-pre ${
+                              estSurlignee && estErreur ? "text-red-200" : "text-slate-200"
+                            }`}
+                          >
                             {ligne || " "}
                           </span>
                         </div>
