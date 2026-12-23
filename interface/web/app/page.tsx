@@ -4,6 +4,7 @@ import { Inter } from "next/font/google";
 import { FormEvent, MouseEvent as ReactMouseEvent, ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { ConfirmDeleteDialog } from "./_components/ConfirmDeleteDialog";
 import { NotificationState, NotificationType, ToastNotification } from "./_components/ToastNotification";
+import { ProjectResultsTabs } from "./_components/ProjectResultsTabs";
 
 // Police Inter chargée via next/font/google (fallback system-ui automatique)
 const inter = Inter({
@@ -18,6 +19,9 @@ const API_URL = "http://localhost:8000";
 const STORAGE_DEPOTS = "genius_ai_depots_v1";
 const STORAGE_HISTORIQUES = "genius_ai_historiques_v1";
 const STORAGE_SIDEBAR_REPLIEE = "genius_ai_sidebar_repliee_v1";
+const STORAGE_THEME = "genius_ai_theme_v1";
+
+type ThemeMode = "dark" | "light";
 
 // Durée d'affichage du toast d'annulation après la suppression d'un traitement
 const DUREE_ANNULATION_MS = 6000;
@@ -334,6 +338,7 @@ interface DepotInfo {
   nom: string;
   nb_fichiers: number;
   nb_chunks?: number;
+  taille_zip?: number;
   date: string;
 }
 
@@ -367,7 +372,7 @@ function rendreTexteEnLigne(texte: string, clePrefix: string): ReactNode[] {
   return tokens.map((token, idx) => {
     if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
       return (
-        <strong key={`${clePrefix}-b-${idx}`} className="font-semibold text-white">
+        <strong key={`${clePrefix}-b-${idx}`} className="font-semibold text-slate-100">
           {token.slice(2, -2)}
         </strong>
       );
@@ -654,7 +659,7 @@ function ReponseFormatee({
             blocs.push(
               <h3
                 key={`h-${segIdx}-${idx}`}
-                className="pt-2 text-[18px] font-bold leading-snug text-white"
+                className="pt-2 text-[18px] font-bold leading-snug text-slate-100"
               >
                 {rendreTexteEnLigne(matchTitre[1], `h-${segIdx}-${idx}`)}
               </h3>
@@ -668,7 +673,7 @@ function ReponseFormatee({
             blocs.push(
               <h3
                 key={`hb-${segIdx}-${idx}`}
-                className="pt-2 text-[18px] font-bold leading-snug text-white"
+                className="pt-2 text-[18px] font-bold leading-snug text-slate-100"
               >
                 {matchTitreGras[1]}
               </h3>
@@ -1039,6 +1044,50 @@ function IconeErreurRond({ className = "h-3.5 w-3.5" }: { className?: string }) 
   );
 }
 
+// Icône SVG soleil pour passer en mode clair
+function IconeSoleil({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2" />
+      <path d="M12 20v2" />
+      <path d="m4.93 4.93 1.41 1.41" />
+      <path d="m17.66 17.66 1.41 1.41" />
+      <path d="M2 12h2" />
+      <path d="M20 12h2" />
+      <path d="m6.34 17.66-1.41 1.41" />
+      <path d="m19.07 4.93-1.41 1.41" />
+    </svg>
+  );
+}
+
+// Icône SVG lune pour passer en mode sombre
+function IconeLune({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+    </svg>
+  );
+}
+
 export default function Home() {
   const inputZipRef = useRef<HTMLInputElement>(null);
   const finConversationRef = useRef<HTMLDivElement>(null);
@@ -1058,6 +1107,7 @@ export default function Home() {
   const [stockageCharge, setStockageCharge] = useState(false);
   const [sidebarOuverteMobile, setSidebarOuverteMobile] = useState(false);
   const [sidebarRepliee, setSidebarRepliee] = useState(false);
+  const [theme, setTheme] = useState<ThemeMode>("dark");
   const [ongletSidebar, setOngletSidebar] = useState<"historique" | "depots">("historique");
   const [filtreDepots, setFiltreDepots] = useState("");
   const [filtreHistorique, setFiltreHistorique] = useState("");
@@ -1133,11 +1183,13 @@ export default function Home() {
   const [projetCharge, setProjetCharge] = useState<UploadResponse | null>(null);
   const [glisserActif, setGlisserActif] = useState(false);
 
-  // État du panneau d'arborescence du projet actif
+  // État du panneau d'arborescence et de l'espace « Résultats du projet » (6 onglets)
   const [treeOuvert, setTreeOuvert] = useState(false);
   const [treeData, setTreeData] = useState<TreeResponse | null>(null);
   const [chargementTree, setChargementTree] = useState(false);
   const [erreurTree, setErreurTree] = useState<string | null>(null);
+  const [afficherResultatsProjet, setAfficherResultatsProjet] = useState(false);
+  const resultatsAnchorRef = useRef<HTMLDivElement>(null);
 
   const [question, setQuestion] = useState("");
   const [reponse, setReponse] = useState<string | null>(null);
@@ -1155,11 +1207,23 @@ export default function Home() {
   const [chargementFichier, setChargementFichier] = useState(false);
   const [erreurFichier, setErreurFichier] = useState<string | null>(null);
 
-  // Recharge silencieusement l'arborescence pour synchroniser nb_fichiers et nb_chunks
+  // Recharge l'arborescence pour synchroniser nb_fichiers, nb_chunks et les 6 onglets
   const chargerArborescenceSilencieuse = async (idDepot: string) => {
+    setChargementTree(true);
+    setErreurTree(null);
     try {
       const res = await fetch(`${API_URL}/repo/${idDepot}/tree`);
-      if (!res.ok) return;
+      if (!res.ok) {
+        let message = `Arborescence indisponible (${res.status}).`;
+        try {
+          const data = (await res.json()) as { detail?: string };
+          if (data.detail) message = data.detail;
+        } catch {
+          // Conserve le message par défaut
+        }
+        setErreurTree(message);
+        return;
+      }
       const data = (await res.json()) as TreeResponse;
       setTreeData(data);
       setDepots((prev) =>
@@ -1174,17 +1238,44 @@ export default function Home() {
         )
       );
     } catch {
-      // Silencieux si l'API n'est pas joignable
+      setErreurTree("Impossible de joindre l'API pour charger l'arborescence.");
+    } finally {
+      setChargementTree(false);
     }
   };
 
-  // Chargement initial des dépôts, historiques et préférence de volet depuis localStorage
+  const appliquerThemeDom = useCallback((nouveauTheme: ThemeMode) => {
+    const root = document.documentElement;
+    root.dataset.theme = nouveauTheme;
+    root.classList.toggle("dark", nouveauTheme === "dark");
+    root.classList.toggle("light", nouveauTheme === "light");
+  }, []);
+
+  const handleBasculerTheme = () => {
+    const actuel =
+      document.documentElement.dataset.theme === "light" ? "light" : "dark";
+    const suivant: ThemeMode = actuel === "dark" ? "light" : "dark";
+    setTheme(suivant);
+    appliquerThemeDom(suivant);
+    try {
+      localStorage.setItem(STORAGE_THEME, suivant);
+    } catch {
+      // Ignore si quota localStorage dépassé
+    }
+  };
+
+  // Chargement initial des dépôts, historiques, thème et préférence de volet depuis localStorage
   useEffect(() => {
     let actif = true;
 
     queueMicrotask(() => {
       if (!actif) return;
       try {
+        const themeBrut = localStorage.getItem(STORAGE_THEME);
+        const themeInitial: ThemeMode = themeBrut === "light" ? "light" : "dark";
+        setTheme(themeInitial);
+        appliquerThemeDom(themeInitial);
+
         const replieeBrute = localStorage.getItem(STORAGE_SIDEBAR_REPLIEE);
         if (replieeBrute === "true") {
           setSidebarRepliee(true);
@@ -1240,7 +1331,7 @@ export default function Home() {
     return () => {
       actif = false;
     };
-  }, []);
+  }, [appliquerThemeDom]);
 
   // Persiste l'état replié / déplié du volet latéral sur desktop
   useEffect(() => {
@@ -1744,11 +1835,9 @@ export default function Home() {
     }
   };
 
-  // Envoie la question à l'agent via POST /chat et suit son statut (en_cours -> reussi / echoue)
-  const handleAnalyser = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-
-    const questionNettoyee = question.trim();
+  // Exécute une question auprès de POST /chat (partagé entre la barre principale et l'onglet Assistant IA)
+  const executerQuestionAgent = async (questionBrute: string) => {
+    const questionNettoyee = questionBrute.trim();
     if (!questionNettoyee) {
       setErreur("Veuillez saisir une question sur le projet avant d'analyser.");
       return;
@@ -1852,6 +1941,12 @@ export default function Home() {
     }
   };
 
+  // Envoie la question à l'agent via POST /chat et suit son statut (en_cours -> reussi / echoue)
+  const handleAnalyser = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    await executerQuestionAgent(question);
+  };
+
   // Envoie une archive ZIP vers POST /repo/upload et met à jour le repoId actif
   const handleUploadZip = async (fichier: File) => {
     if (!fichier.name.toLowerCase().endsWith(".zip")) {
@@ -1892,6 +1987,7 @@ export default function Home() {
         nom: fichier.name,
         nb_fichiers: data.nb_fichiers,
         nb_chunks: data.nb_chunks,
+        taille_zip: fichier.size,
         date: new Date().toISOString(),
       };
 
@@ -1902,6 +1998,7 @@ export default function Home() {
         ...prev.filter((d) => d.repo_id !== data.repo_id),
       ]);
       setProjetCharge(data);
+      setAfficherResultatsProjet(true);
       setTreeData(null);
       setReponse(null);
       setSources([]);
@@ -1909,7 +2006,17 @@ export default function Home() {
       setSourceActive(null);
       setErreur(null);
       setSidebarOuverteMobile(false);
-      void chargerArborescenceSilencieuse(data.repo_id);
+      await chargerArborescenceSilencieuse(data.repo_id);
+      afficherNotification(
+        "succes",
+        `Projet « ${fichier.name} » indexé (${data.nb_fichiers} fichiers, ${data.nb_chunks} chunks).`
+      );
+      setTimeout(() => {
+        resultatsAnchorRef.current?.scrollIntoView({
+          behavior: "smooth",
+          block: "start",
+        });
+      }, 150);
     } catch (err) {
       const message =
         err instanceof Error
@@ -2110,12 +2217,12 @@ export default function Home() {
   // Contenu réutilisable du volet latéral (onglets « Historique » et « Dépôts »)
   const renderContenuSidebar = (estMobile = false) => (
     <div className="flex h-full flex-col">
-      <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 px-4 py-3.5">
+      <div className="gold-rule-bottom flex items-center justify-between gap-2 border-b border-slate-800/80 px-4 py-3.5">
         <div className="flex items-center gap-2 min-w-0">
           {ongletSidebar === "historique" ? (
-            <IconeHistorique className="h-4 w-4 shrink-0 text-cyan-400" />
+            <IconeHistorique className="gold-text h-4 w-4 shrink-0" />
           ) : (
-            <IconeDossier className="h-4 w-4 shrink-0 text-cyan-400" />
+            <IconeDossier className="gold-text h-4 w-4 shrink-0" />
           )}
           <h2 className="truncate text-xs font-semibold uppercase tracking-wider text-slate-200">
             {ongletSidebar === "historique" ? "Historique" : "Dépôts"}
@@ -2127,7 +2234,7 @@ export default function Home() {
             type="button"
             onClick={() => setSidebarOuverteMobile(false)}
             aria-label="Fermer le volet d'historique"
-            className="rounded-lg border border-slate-700/70 px-2.5 py-1 text-xs text-slate-300 transition hover:bg-slate-800 hover:text-white focus:outline-none focus:ring-2 focus:ring-cyan-400/60"
+            className="rounded-lg border border-slate-700/70 px-2.5 py-1 text-xs text-slate-300 transition hover:bg-slate-800 hover:text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-400/60"
           >
             Fermer
           </button>
@@ -2137,7 +2244,7 @@ export default function Home() {
             onClick={() => setSidebarRepliee(true)}
             aria-label="Replier le volet d'historique"
             title="Replier le volet"
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-700/70 p-1.5 text-slate-400 transition hover:border-slate-600 hover:bg-slate-800 hover:text-white focus:outline-none focus:ring-2 focus:ring-cyan-400/60"
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-700/70 p-1.5 text-slate-400 transition hover:border-slate-600 hover:bg-slate-800 hover:text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-400/60"
           >
             <IconePanneau className="h-3.5 w-3.5" />
           </button>
@@ -2151,7 +2258,7 @@ export default function Home() {
           onClick={() => setOngletSidebar("historique")}
           className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
             ongletSidebar === "historique"
-              ? "bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40"
+              ? "gold-badge border"
               : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
           }`}
         >
@@ -2166,7 +2273,7 @@ export default function Home() {
           onClick={() => setOngletSidebar("depots")}
           className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
             ongletSidebar === "depots"
-              ? "bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40"
+              ? "gold-badge border"
               : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
           }`}
         >
@@ -2317,7 +2424,7 @@ export default function Home() {
             )}
           </div>
 
-          <div className="border-t border-slate-800/80 p-3">
+          <div className="gold-rule-top border-t border-slate-800/80 p-3">
             <button
               type="button"
               disabled={conversationActive.length === 0}
@@ -2569,10 +2676,14 @@ export default function Home() {
         }
       `}</style>
 
-      {/* Halo lumineux décoratif discret en arrière-plan */}
+      {/* Halos lumineux décoratifs discrets (cyan + or) en arrière-plan */}
       <div
         aria-hidden="true"
         className="pointer-events-none fixed inset-x-0 top-0 -z-0 mx-auto h-80 max-w-4xl rounded-full bg-cyan-500/10 blur-3xl"
+      />
+      <div
+        aria-hidden="true"
+        className="gold-halo pointer-events-none fixed left-1/2 top-[-3rem] -z-0 h-72 w-[42rem] -translate-x-1/2 rounded-full blur-3xl"
       />
 
       {/* Sidebar gauche desktop (repliable) */}
@@ -2591,7 +2702,7 @@ export default function Home() {
           <div
             onClick={() => setSidebarOuverteMobile(false)}
             aria-hidden="true"
-            className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm"
+            className="theme-overlay absolute inset-0 bg-slate-950/70 backdrop-blur-sm"
           />
           <aside
             role="dialog"
@@ -2606,38 +2717,56 @@ export default function Home() {
 
       {/* Contenu principal (header et logo GENIUS AI centrés intacts) */}
       <div className="relative z-10 mx-auto flex min-w-0 w-full max-w-5xl flex-1 flex-col px-4 py-10 sm:px-6 lg:py-14">
-        {/* Bouton d'ouverture du volet (toujours visible sur mobile, et sur desktop quand replié) */}
-        <div className={`mb-4 flex justify-start ${sidebarRepliee ? "" : "lg:hidden"}`}>
+        {/* Barre supérieure : ouverture du volet (mobile / replié) + bascule mode sombre/clair */}
+        <div className="mb-4 flex items-center justify-between gap-2">
+          <div className={sidebarRepliee ? "" : "lg:invisible"}>
+            <button
+              type="button"
+              onClick={() => {
+                if (window.matchMedia("(min-width: 1024px)").matches) {
+                  setSidebarRepliee(false);
+                } else {
+                  setSidebarOuverteMobile(true);
+                }
+              }}
+              aria-label="Ouvrir le volet d'historique"
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-700/70 bg-slate-900/70 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-400/60 hover:text-cyan-200 focus:outline-none focus:ring-2 focus:ring-cyan-400/60"
+            >
+              <IconeMenu className="h-4 w-4 text-cyan-400 lg:hidden" />
+              <IconePanneau className="hidden h-4 w-4 text-cyan-400 lg:block" />
+              <span>Historique ({nbQuestionsDepot})</span>
+            </button>
+          </div>
+
           <button
             type="button"
-            onClick={() => {
-              if (window.matchMedia("(min-width: 1024px)").matches) {
-                setSidebarRepliee(false);
-              } else {
-                setSidebarOuverteMobile(true);
-              }
-            }}
-            aria-label="Ouvrir le volet d'historique"
-            className="inline-flex items-center gap-2 rounded-xl border border-slate-700/70 bg-slate-900/70 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-400/60 hover:text-cyan-200 focus:outline-none focus:ring-2 focus:ring-cyan-400/60"
+            onClick={handleBasculerTheme}
+            aria-pressed={theme === "light"}
+            aria-label={
+              theme === "light" ? "Passer en mode sombre" : "Passer en mode clair"
+            }
+            title={theme === "light" ? "Passer en mode sombre" : "Passer en mode clair"}
+            className="gold-hover-border inline-flex items-center gap-2 rounded-xl border border-slate-700/70 bg-slate-900/75 px-3 py-1.5 text-xs font-medium text-slate-200 shadow-sm backdrop-blur-md transition hover:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-cyan-400/60"
           >
-            <IconeMenu className="h-4 w-4 text-cyan-400 lg:hidden" />
-            <IconePanneau className="hidden h-4 w-4 text-cyan-400 lg:block" />
-            <span>Historique ({nbQuestionsDepot})</span>
+            <IconeSoleil className="gold-text hidden h-4 w-4 dark:block" />
+            <IconeLune className="gold-text block h-4 w-4 dark:hidden" />
+            <span className="hidden dark:inline">Mode clair</span>
+            <span className="inline dark:hidden">Mode sombre</span>
           </button>
         </div>
 
         {/* 1. Header : badge, logo, titre dégradé et sous-titre */}
         <header className="animate-fade-in-up mb-10 flex flex-col items-center text-center">
-          <span className="mb-5 inline-flex items-center gap-2 rounded-full border border-cyan-400/50 bg-cyan-500/10 px-4 py-1.5 text-xs font-medium tracking-wide text-cyan-300 backdrop-blur-md">
-            <span className="h-2 w-2 rounded-full bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.8)]" />
+          <span className="gold-badge mb-5 inline-flex items-center gap-2 rounded-full border px-4 py-1.5 text-xs font-medium tracking-wide backdrop-blur-md">
+            <span className="gold-dot h-2 w-2 rounded-full" />
             Agent IA · Hackathon ISI 2026
           </span>
 
           <div className="flex items-center gap-3.5">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-cyan-400/30 bg-gradient-to-br from-blue-500/20 to-cyan-500/20 text-cyan-300 shadow-lg shadow-cyan-500/10 backdrop-blur-md">
+            <div className="gold-icon-box flex h-12 w-12 items-center justify-center rounded-2xl border backdrop-blur-md">
               <IconeGenius className="h-7 w-7" />
             </div>
-            <h1 className="bg-gradient-to-r from-blue-400 to-cyan-400 bg-clip-text text-4xl font-bold tracking-tight text-transparent sm:text-5xl">
+            <h1 className="gold-title-gradient bg-clip-text text-4xl font-bold tracking-tight text-transparent sm:text-5xl">
               GENIUS AI
             </h1>
           </div>
@@ -2645,6 +2774,7 @@ export default function Home() {
           <p className="mt-4 max-w-2xl text-base text-slate-300 sm:text-lg">
             L&apos;agent intelligent pour comprendre, analyser et faire évoluer ton code
           </p>
+          <span aria-hidden="true" className="gold-hairline mt-5 h-px w-40 rounded-full" />
         </header>
 
         {/* Zone d'upload professionnelle + Carte Projet actif */}
@@ -2810,28 +2940,47 @@ export default function Home() {
           )}
 
           {/* 4. Carte « Projet actif » avec repo_id + bouton « Voir l'arborescence » */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-700/50 bg-slate-900/55 px-5 py-3 shadow-lg backdrop-blur-xl">
+          <div className="gold-active-card flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-700/50 bg-slate-900/60 px-5 py-3 backdrop-blur-xl">
             <div className="flex items-center gap-2.5 text-xs">
-              <span className="h-2 w-2 rounded-full bg-cyan-400" />
+              <span className="gold-dot h-2 w-2 rounded-full" />
               <span className="text-slate-400">Projet actif :</span>
               <span className="rounded-lg border border-slate-700/70 bg-slate-950/70 px-2.5 py-1 font-mono font-medium text-cyan-300">
                 {repoId}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => void handleVoirArborescence()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-950/60 px-3.5 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-400/60 hover:bg-slate-800 hover:text-cyan-200"
-            >
-              <IconeFichier className="h-3.5 w-3.5 text-cyan-400" />
-              <span>Voir l&apos;arborescence</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {!afficherResultatsProjet && !projetCharge && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAfficherResultatsProjet(true);
+                    setTimeout(() => {
+                      resultatsAnchorRef.current?.scrollIntoView({
+                        behavior: "smooth",
+                        block: "start",
+                      });
+                    }, 80);
+                  }}
+                  className="gold-badge inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium transition hover:opacity-90"
+                >
+                  <span>Ouvrir les résultats (6 onglets)</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleVoirArborescence()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-950/60 px-3.5 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-400/60 hover:bg-slate-800 hover:text-cyan-200"
+              >
+                <IconeFichier className="h-3.5 w-3.5 text-cyan-400" />
+                <span>Voir l&apos;arborescence</span>
+              </button>
+            </div>
           </div>
         </section>
 
         {/* 2. Barre de question */}
         <section
-          className="animate-fade-in-up rounded-2xl border border-slate-700/50 bg-slate-900/60 p-3 shadow-2xl backdrop-blur-xl sm:p-4"
+          className="gold-hover-border animate-fade-in-up rounded-2xl border border-slate-700/60 bg-slate-900/70 p-3 shadow-2xl backdrop-blur-xl transition-colors sm:p-4"
           style={{ animationDelay: "100ms" }}
         >
           <form
@@ -3039,7 +3188,7 @@ export default function Home() {
                             traitementSelectionne.id
                           )
                         }
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-slate-500 hover:bg-slate-800 hover:text-white"
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-slate-500 hover:bg-slate-800 hover:text-slate-100"
                       >
                         {estCopieSel ? (
                           <>
@@ -3171,7 +3320,7 @@ export default function Home() {
                         <button
                           type="button"
                           onClick={() => void handleCopierReponse(msg.reponse, msg.id)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-700/70 bg-slate-950/60 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition hover:border-slate-500 hover:bg-slate-800 hover:text-white"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-700/70 bg-slate-950/60 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition hover:border-slate-500 hover:bg-slate-800 hover:text-slate-100"
                         >
                           {estCopieMsg ? (
                             <>
@@ -3312,7 +3461,7 @@ export default function Home() {
                       <button
                         type="button"
                         onClick={() => void handleCopierReponse()}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-slate-500 hover:bg-slate-800 hover:text-white"
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-slate-500 hover:bg-slate-800 hover:text-slate-100"
                       >
                         {copieEffectuee ? (
                           <>
@@ -3391,6 +3540,31 @@ export default function Home() {
 
         <div ref={finConversationRef} />
 
+        {/* Section « Résultats du projet » (6 onglets) affichée automatiquement après import ZIP */}
+        <div ref={resultatsAnchorRef} />
+        {(afficherResultatsProjet || projetCharge !== null) && (
+          <ProjectResultsTabs
+            key={repoId}
+            apiUrl={API_URL}
+            depot={depotActif}
+            treeData={treeData}
+            chargementTree={chargementTree}
+            erreurTree={erreurTree}
+            conversation={conversationActive}
+            chargementChatPrincipal={chargement}
+            erreurChatPrincipal={erreur}
+            onRechargerTree={() => void chargerArborescenceSilencieuse(repoId)}
+            onEnvoyerQuestionAssistant={executerQuestionAgent}
+            onOuvrirSource={(src) => void handleOuvrirSource(src)}
+            renderMarkdown={(texte) => (
+              <ReponseFormatee
+                texte={texte}
+                etapeBadgeClass={STYLES_OUTILS.chercher_code.etapeBadge}
+              />
+            )}
+          />
+        )}
+
         {/* Barre d'actions de conversation */}
         {conversationActive.length > 0 && (
           <div className="mt-4 flex flex-wrap items-center justify-between gap-2 px-1 text-xs">
@@ -3421,8 +3595,11 @@ export default function Home() {
         )}
 
         {/* 5. Footer discret avec légende des outils de l'agent */}
-        <footer className="mt-auto space-y-1.5 pt-12 text-center text-xs text-slate-500">
-          <p>GENIUS AI — Hackathon Agents IA ISI 2026</p>
+        <footer className="mt-auto space-y-2 pt-12 text-center text-xs text-slate-500">
+          <div aria-hidden="true" className="gold-hairline mx-auto mb-3 h-px w-32 rounded-full" />
+          <p className="font-medium text-slate-400">
+            <span className="gold-text">GENIUS AI</span> — Hackathon Agents IA ISI 2026
+          </p>
           <p className="font-mono text-[11px] text-slate-500/90">
             {OUTILS_AGENT.map((outil, index) => (
               <span key={outil}>
@@ -3443,7 +3620,7 @@ export default function Home() {
           <div
             onClick={fermerPanneau}
             aria-hidden="true"
-            className="absolute inset-0 bg-slate-950/60 backdrop-blur-sm transition-opacity duration-300"
+            className="theme-overlay absolute inset-0 bg-slate-950/60 backdrop-blur-sm transition-opacity duration-300"
           />
 
           <aside
@@ -3468,7 +3645,7 @@ export default function Home() {
               <button
                 type="button"
                 onClick={fermerPanneau}
-                className="shrink-0 rounded-xl border border-slate-700/70 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:bg-slate-800 hover:text-white"
+                className="shrink-0 rounded-xl border border-slate-700/70 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:bg-slate-800 hover:text-slate-100"
               >
                 Fermer
               </button>
@@ -3554,7 +3731,7 @@ export default function Home() {
           <div
             onClick={() => setTreeOuvert(false)}
             aria-hidden="true"
-            className="absolute inset-0 bg-slate-950/60 backdrop-blur-sm transition-opacity duration-300"
+            className="theme-overlay absolute inset-0 bg-slate-950/60 backdrop-blur-sm transition-opacity duration-300"
           />
 
           <aside
@@ -3577,7 +3754,7 @@ export default function Home() {
               <button
                 type="button"
                 onClick={() => setTreeOuvert(false)}
-                className="shrink-0 rounded-xl border border-slate-700/70 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:bg-slate-800 hover:text-white"
+                className="shrink-0 rounded-xl border border-slate-700/70 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:bg-slate-800 hover:text-slate-100"
               >
                 Fermer
               </button>

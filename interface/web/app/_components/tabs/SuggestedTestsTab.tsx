@@ -1,0 +1,262 @@
+"use client";
+
+import { useState } from "react";
+import {
+  ResultatTestsParse,
+  Source,
+  StatutTestItem,
+} from "../../_lib/projectAnalysis";
+
+interface SuggestedTestsTabProps {
+  fichiers: string[];
+  resultat: ResultatTestsParse | null;
+  chargement: boolean;
+  erreur: string | null;
+  onLancerTests: (fichierCible: string) => void;
+  onOuvrirSource: (source: Source) => void;
+}
+
+const STYLES_STATUT_TEST: Record<StatutTestItem, { label: string; classe: string }> = {
+  suggere: {
+    label: "Suggéré",
+    classe: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+  },
+  en_attente: {
+    label: "En attente d'exécution",
+    classe: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+  },
+  reussi: {
+    label: "Réussi",
+    classe: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+  },
+  echoue: {
+    label: "Échoué",
+    classe: "border-red-500/40 bg-red-500/15 text-red-300",
+  },
+};
+
+const LABELS_CAS: Record<string, { label: string; classe: string }> = {
+  nominal: {
+    label: "Cas de réussite",
+    classe: "border-emerald-500/35 bg-emerald-500/10 text-emerald-300",
+  },
+  echec: {
+    label: "Cas d'échec",
+    classe: "border-red-500/35 bg-red-500/10 text-red-300",
+  },
+  validation: {
+    label: "Validation",
+    classe: "border-orange-500/35 bg-orange-500/10 text-orange-300",
+  },
+  general: {
+    label: "Scénario",
+    classe: "border-slate-700 bg-slate-900 text-slate-300",
+  },
+};
+
+export function SuggestedTestsTab({
+  fichiers,
+  resultat,
+  chargement,
+  erreur,
+  onLancerTests,
+  onOuvrirSource,
+}: SuggestedTestsTabProps) {
+  const [fichierCible, setFichierCible] = useState(fichiers[0] ?? "");
+  const cibleActive = fichierCible || fichiers[0] || "";
+
+  const nbSuggeres = resultat?.scenarios.length ?? 0;
+
+  return (
+    <div className="space-y-5">
+      {/* Mention transparence : aucune exécution backend simulée */}
+      <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs leading-relaxed text-amber-300">
+        <strong>Limitation backend :</strong> aucun endpoint d&apos;exécution de tests
+        n&apos;existe dans <code className="font-mono">interface/api.py</code>. Les
+        scénarios ci-dessous sont réellement générés par{" "}
+        <code className="font-mono">suggerer_tests</code> et restent au statut{" "}
+        <strong>Suggéré</strong> (aucune exécution n&apos;est simulée).
+      </div>
+
+      {/* Sélection du fichier cible */}
+      <div className="rounded-2xl border border-slate-700/60 bg-slate-950/60 p-4">
+        <h4 className="mb-1 text-sm font-bold text-slate-100">
+          Générer un plan de tests (<code className="font-mono text-xs text-emerald-300">suggerer_tests</code>)
+        </h4>
+        <p className="mb-3 text-xs text-slate-400">
+          Détecte les fichiers de tests existants, les méthodes du fichier et propose des
+          scénarios nominaux et d&apos;échec.
+        </p>
+
+        <div className="flex flex-col gap-2.5 sm:flex-row">
+          <select
+            value={cibleActive}
+            onChange={(e) => setFichierCible(e.target.value)}
+            aria-label="Fichier cible pour les suggestions de tests"
+            className="min-w-0 flex-1 rounded-xl border border-slate-700/70 bg-slate-900 px-3 py-2.5 font-mono text-xs text-slate-100 outline-none focus:border-emerald-400/70"
+          >
+            {fichiers.length === 0 ? (
+              <option value="">Aucun fichier disponible</option>
+            ) : (
+              fichiers.map((f) => (
+                <option key={f} value={f}>
+                  {f}
+                </option>
+              ))
+            )}
+          </select>
+          <button
+            type="button"
+            disabled={chargement || !cibleActive}
+            onClick={() => onLancerTests(cibleActive)}
+            className="shrink-0 rounded-xl bg-gradient-to-r from-blue-500 to-cyan-500 px-5 py-2.5 text-xs font-semibold text-white transition hover:from-blue-400 hover:to-cyan-400 disabled:opacity-50"
+          >
+            {chargement ? "Génération…" : "Suggérer des tests"}
+          </button>
+        </div>
+      </div>
+
+      {erreur && (
+        <div
+          role="alert"
+          className="rounded-xl border border-red-500/40 bg-red-950/50 px-4 py-3 text-xs text-red-200"
+        >
+          {erreur}
+        </div>
+      )}
+
+      {/* Compteurs explicites par statut réel */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="rounded-xl border border-cyan-500/35 bg-slate-950/55 p-3">
+          <p className="text-[11px] text-slate-400">Tests suggérés</p>
+          <p className="mt-1 text-xl font-bold text-cyan-300">{nbSuggeres}</p>
+        </div>
+        <div className="rounded-xl border border-amber-500/35 bg-slate-950/55 p-3">
+          <p className="text-[11px] text-slate-400">En attente</p>
+          <p className="mt-1 text-xl font-bold text-amber-300">0</p>
+        </div>
+        <div className="rounded-xl border border-emerald-500/35 bg-slate-950/55 p-3">
+          <p className="text-[11px] text-slate-400">Exécutés réussis</p>
+          <p className="mt-1 text-xl font-bold text-emerald-300">0</p>
+        </div>
+        <div className="rounded-xl border border-red-500/35 bg-slate-950/55 p-3">
+          <p className="text-[11px] text-slate-400">Exécutés échoués</p>
+          <p className="mt-1 text-xl font-bold text-red-300">0</p>
+        </div>
+      </div>
+
+      {chargement ? (
+        <div className="flex items-center gap-2.5 py-8 text-sm text-cyan-300">
+          <span className="h-4 w-4 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
+          <span>Analyse des méthodes et des tests existants…</span>
+        </div>
+      ) : !resultat ? (
+        <div className="rounded-2xl border border-dashed border-slate-700/70 bg-slate-950/40 p-8 text-center text-xs text-slate-400">
+          Sélectionne un fichier ci-dessus pour obtenir les zones à tester et les scénarios
+          proposés par GENIUS AI.
+        </div>
+      ) : (
+        <div className="space-y-5">
+          {/* Tests existants */}
+          <div className="rounded-2xl border border-slate-700/60 bg-slate-950/55 p-4">
+            <h5 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
+              Fichiers de tests existants détectés ({resultat.testsExistants.length})
+            </h5>
+            {resultat.testsExistants.length === 0 ? (
+              <p className="text-xs text-slate-500">
+                Aucun fichier de test détecté dans ce dépôt.
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {resultat.testsExistants.map((testFile) => (
+                  <button
+                    key={testFile}
+                    type="button"
+                    onClick={() =>
+                      onOuvrirSource({
+                        file: testFile,
+                        start_line: 1,
+                        end_line: 1,
+                        outil: "suggerer_tests",
+                      })
+                    }
+                    className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 font-mono text-xs text-emerald-300 transition hover:border-emerald-400"
+                  >
+                    {testFile}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Fonctions / zones à tester */}
+          {resultat.zones.length > 0 && (
+            <div className="space-y-2.5">
+              <h5 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                Fonctions &amp; zones à tester ({resultat.zones.length})
+              </h5>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {resultat.zones.map((zone, idx) => (
+                  <button
+                    key={`${zone.file}-${zone.start_line}-${idx}`}
+                    type="button"
+                    onClick={() =>
+                      onOuvrirSource({
+                        file: zone.file,
+                        start_line: zone.start_line,
+                        end_line: zone.end_line,
+                        outil: "suggerer_tests",
+                      })
+                    }
+                    className="rounded-xl border border-slate-700/60 bg-slate-950/60 p-3 text-left transition hover:border-emerald-400/50"
+                  >
+                    <p className="font-mono text-xs font-semibold text-emerald-300">
+                      {zone.file}:{zone.start_line}
+                      {zone.end_line !== zone.start_line ? `-${zone.end_line}` : ""}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-300">{zone.raison}</p>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Scénarios proposés */}
+          <div className="space-y-2.5">
+            <h5 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              Scénarios de test proposés ({resultat.scenarios.length})
+            </h5>
+            {resultat.scenarios.length === 0 ? (
+              <p className="text-xs text-slate-500">
+                Aucun scénario détaillé retourné pour ce fichier.
+              </p>
+            ) : (
+              resultat.scenarios.map((sc) => {
+                const st = STYLES_STATUT_TEST[sc.statut];
+                const cas = LABELS_CAS[sc.typeCas] ?? LABELS_CAS.general;
+                return (
+                  <div
+                    key={sc.id}
+                    className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-slate-700/60 bg-slate-950/60 p-3.5"
+                  >
+                    <p className="min-w-0 flex-1 text-xs leading-relaxed text-slate-200">
+                      {sc.description}
+                    </p>
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${cas.classe}`}>
+                        {cas.label}
+                      </span>
+                      <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${st.classe}`}>
+                        {st.label}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

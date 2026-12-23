@@ -69,7 +69,7 @@ export function ToastNotification({
           type="button"
           onClick={onDismiss}
           aria-label="Fermer la notification"
-          className="shrink-0 rounded-lg p-1 text-slate-400 transition hover:bg-white/10 hover:text-white focus:outline-none focus:ring-2 focus:ring-cyan-400/60"
+          className="shrink-0 rounded-lg p-1 text-slate-400 transition hover:bg-slate-800/80 hover:text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-400/60"
         >
           <svg
             viewBox="0 0 24 24"

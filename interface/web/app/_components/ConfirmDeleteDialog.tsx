@@ -128,7 +128,7 @@ export function ConfirmDeleteDialog({
           </div>
 
           <div className="min-w-0 space-y-1.5">
-            <h2 id={titreId} className="text-base font-bold text-white">
+            <h2 id={titreId} className="text-base font-bold text-slate-100">
               {titre}
             </h2>
             <p id={descriptionId} className="text-sm leading-relaxed text-slate-300">

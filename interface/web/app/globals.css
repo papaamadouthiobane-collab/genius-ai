@@ -1,8 +1,154 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
+
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --background: #020617;
+  --foreground: #f1f5f9;
+  color-scheme: dark;
+
+  /* Touche dorée — mode sombre (or champagne raffiné) */
+  --gold: #e5b95c;
+  --gold-strong: #f2cf7e;
+  --gold-soft: rgb(229 185 92 / 0.12);
+  --gold-border: rgb(229 185 92 / 0.36);
+  --gold-border-strong: rgb(242 207 126 / 0.62);
+  --gold-glow: rgb(229 185 92 / 0.22);
+  --gold-hairline: linear-gradient(90deg, transparent, rgb(229 185 92 / 0.65), transparent);
+}
+
+/* Mode clair : palette pierre chaude / parchemin doux (faible éblouissement) + or bronze */
+html[data-theme="light"] {
+  --background: #e8e5de;
+  --foreground: #1f242c;
+  color-scheme: light;
+
+  /* Touche dorée — mode clair (or bronze contrasté sur fond chaud) */
+  --gold: #9a6d1a;
+  --gold-strong: #7d5610;
+  --gold-soft: rgb(180 130 36 / 0.11);
+  --gold-border: rgb(168 121 32 / 0.34);
+  --gold-border-strong: rgb(154 109 26 / 0.6);
+  --gold-glow: rgb(180 130 36 / 0.16);
+  --gold-hairline: linear-gradient(90deg, transparent, rgb(168 121 32 / 0.55), transparent);
+
+  /* Surfaces douces et chaudes (aucun blanc pur éblouissant) */
+  --color-slate-950: #e5e1d8;
+  --color-slate-900: #f3f0e9;
+  --color-slate-800: #dad5c9;
+  --color-slate-700: #c7c0b2;
+  --color-slate-600: #a69d8e;
+  --color-slate-500: #666c75;
+  --color-slate-400: #515863;
+  --color-slate-300: #3d4450;
+  --color-slate-200: #2a313b;
+  --color-slate-100: #1f242c;
+  --color-indigo-950: #e3dccd;
+
+  /* Accents assagis et contrastés pour une lecture reposante sur fond chaud */
+  --color-cyan-100: #0c3547;
+  --color-cyan-200: #164e63;
+  --color-cyan-300: #155e75;
+  --color-cyan-400: #0e7490;
+  --color-cyan-500: #0e7490;
+  --color-cyan-950: #e3ecee;
+
+  --color-blue-200: #1e3a8a;
+  --color-blue-300: #1d4ed8;
+  --color-blue-400: #2557b8;
+  --color-blue-500: #2557b8;
+
+  --color-emerald-100: #0a3f2f;
+  --color-emerald-200: #0f513c;
+  --color-emerald-300: #14664b;
+  --color-emerald-400: #177a58;
+  --color-emerald-950: #e3eee8;
+
+  --color-red-100: #6e1d1d;
+  --color-red-200: #872323;
+  --color-red-300: #9f2929;
+  --color-red-400: #b83232;
+  --color-red-950: #f2e4e3;
+
+  --color-violet-300: #5b3296;
+  --color-violet-400: #6d3fb0;
+
+  --color-orange-300: #9a4012;
+  --color-orange-400: #b84f18;
+
+  --color-amber-300: #946312;
+}
+
+/* Classes utilitaires pour la touche dorée commune aux deux modes */
+.gold-text {
+  color: var(--gold);
+}
+
+.gold-dot {
+  background-color: var(--gold);
+  box-shadow: 0 0 8px var(--gold-glow);
+}
+
+.gold-badge {
+  border-color: var(--gold-border);
+  background-color: var(--gold-soft);
+  color: var(--gold);
+}
+
+.gold-icon-box {
+  border-color: var(--gold-border);
+  background: linear-gradient(135deg, var(--gold-soft), rgb(14 116 144 / 0.1));
+  color: var(--gold);
+  box-shadow: 0 8px 24px -10px var(--gold-glow);
+}
+
+.gold-hairline {
+  background: var(--gold-hairline);
+}
+
+.gold-halo {
+  background: radial-gradient(circle, var(--gold-glow) 0%, transparent 70%);
+}
+
+.gold-hover-border:hover {
+  border-color: var(--gold-border-strong);
+}
+
+.gold-active-card {
+  border-color: var(--gold-border-strong);
+  box-shadow: 0 0 0 1px var(--gold-border), 0 8px 20px -12px var(--gold-glow);
+}
+
+.gold-rule-top {
+  border-top-color: var(--gold-border);
+}
+
+.gold-rule-bottom {
+  border-bottom-color: var(--gold-border);
+}
+
+.gold-title-gradient {
+  background-image: linear-gradient(95deg, var(--color-blue-400) 0%, var(--color-cyan-400) 58%, var(--gold) 100%);
+}
+
+/* Arrière-plans semi-transparents des modales et tiroirs en mode clair */
+html[data-theme="light"] .theme-overlay {
+  background-color: rgb(31 36 44 / 0.36);
+}
+
+html[data-theme="light"] dialog::backdrop {
+  background-color: rgb(31 36 44 / 0.38);
+  backdrop-filter: blur(4px);
+}
+
+/* Ombres adoucies en mode clair */
+html[data-theme="light"] .shadow-2xl,
+html[data-theme="light"] .shadow-xl {
+  --tw-shadow-color: rgb(31 36 44 / 0.08);
+}
+
+html[data-theme="light"] .shadow-lg {
+  --tw-shadow-color: rgb(31 36 44 / 0.06);
 }
 
 @theme inline {
@@ -12,15 +158,9 @@
   --font-mono: var(--font-geist-mono);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
-}
-
 body {
   background: var(--background);
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
+  transition: background-color 200ms ease, color 200ms ease;
 }
