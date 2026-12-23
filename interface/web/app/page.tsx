@@ -12,6 +12,10 @@ const inter = Inter({
 // URL de base de l'API FastAPI locale
 const API_URL = "http://localhost:8000";
 
+// Clés de persistance dans localStorage
+const STORAGE_DEPOTS = "genius_ai_depots_v1";
+const STORAGE_HISTORIQUES = "genius_ai_historiques_v1";
+
 // Étapes affichées pendant l'analyse de l'agent
 const ETAPES_ANALYSE = [
   "1. Recherche dans le dépôt…",
@@ -21,6 +25,25 @@ const ETAPES_ANALYSE = [
 
 // Étapes affichées pendant l'upload et l'indexation d'un ZIP
 const ETAPES_UPLOAD = ["Envoi", "Extraction", "Indexation", "Prêt"];
+
+// Dépôt par défaut présent dès la première visite
+const DEPOT_PAR_DEFAUT: DepotInfo = {
+  repo_id: "test1",
+  nom: "demo-repo (test1)",
+  nb_fichiers: 0,
+  date: "",
+};
+
+// Formate une date ISO ou courante pour l'affichage compact dans la sidebar
+function formaterDateCourte(isoDate?: string): string {
+  const date = isoDate ? new Date(isoDate) : new Date();
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleDateString("fr-FR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  });
+}
 
 // Représente une source retournée par POST /chat
 interface Source {
@@ -129,6 +152,25 @@ interface TreeResponse {
   repo_id: string;
   files: string[];
   nb_chunks: number;
+}
+
+// Représente un dépôt indexé stocké dans localStorage
+interface DepotInfo {
+  repo_id: string;
+  nom: string;
+  nb_fichiers: number;
+  nb_chunks?: number;
+  date: string;
+}
+
+// Représente un échange question/réponse dans l'historique d'un dépôt
+interface MessageConversation {
+  id: string;
+  question: string;
+  reponse: string;
+  sources: Source[];
+  outil: string | null;
+  date: string;
 }
 
 // Compte combien de sources retournées sont réellement citées dans la réponse
@@ -624,9 +666,115 @@ function IconeCopier({ className = "h-4 w-4" }: { className?: string }) {
   );
 }
 
+// Icône SVG téléchargement pour le bouton « Exporter la réponse »
+function IconeTelecharger({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+      <polyline points="7 10 12 15 17 10" />
+      <line x1="12" y1="15" x2="12" y2="3" />
+    </svg>
+  );
+}
+
+// Icône SVG menu hamburger pour replier/ouvrir la sidebar sur mobile
+function IconeMenu({ className = "h-5 w-5" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <line x1="3" y1="6" x2="21" y2="6" />
+      <line x1="3" y1="12" x2="21" y2="12" />
+      <line x1="3" y1="18" x2="21" y2="18" />
+    </svg>
+  );
+}
+
+// Icône SVG plus pour les boutons « Nouveau projet » et « Nouvelle conversation »
+function IconePlus({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <line x1="12" y1="5" x2="12" y2="19" />
+      <line x1="5" y1="12" x2="19" y2="12" />
+    </svg>
+  );
+}
+
+// Icône SVG dossier pour la liste des dépôts
+function IconeDossier({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+    </svg>
+  );
+}
+
+// Icône SVG corbeille pour effacer une conversation
+function IconeTrash({ className = "h-3.5 w-3.5" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <polyline points="3 6 5 6 21 6" />
+      <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+      <path d="M10 11v6" />
+      <path d="M14 11v6" />
+      <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+    </svg>
+  );
+}
+
 export default function Home() {
   const inputZipRef = useRef<HTMLInputElement>(null);
+  const finConversationRef = useRef<HTMLDivElement>(null);
   const [repoId, setRepoId] = useState("test1");
+  const [depots, setDepots] = useState<DepotInfo[]>([DEPOT_PAR_DEFAUT]);
+  const [historiques, setHistoriques] = useState<Record<string, MessageConversation[]>>({});
+  const [stockageCharge, setStockageCharge] = useState(false);
+  const [sidebarOuverteMobile, setSidebarOuverteMobile] = useState(false);
+  const [afficherZoneUpload, setAfficherZoneUpload] = useState(true);
+
   const [uploadEnCours, setUploadEnCours] = useState(false);
   const [etapeUpload, setEtapeUpload] = useState(0);
   const [nomArchive, setNomArchive] = useState<string | null>(null);
@@ -645,6 +793,7 @@ export default function Home() {
   const [sources, setSources] = useState<Source[]>([]);
   const [outilUtilise, setOutilUtilise] = useState<string | null>(null);
   const [copieEffectuee, setCopieEffectuee] = useState(false);
+  const [idCopieActif, setIdCopieActif] = useState<string | null>(null);
   const [chargement, setChargement] = useState(false);
   const [etapeAnalyse, setEtapeAnalyse] = useState(0);
   const [erreur, setErreur] = useState<string | null>(null);
@@ -654,6 +803,83 @@ export default function Home() {
   const [contenuFichier, setContenuFichier] = useState("");
   const [chargementFichier, setChargementFichier] = useState(false);
   const [erreurFichier, setErreurFichier] = useState<string | null>(null);
+
+  // Recharge silencieusement l'arborescence pour synchroniser nb_fichiers et nb_chunks
+  const chargerArborescenceSilencieuse = async (idDepot: string) => {
+    try {
+      const res = await fetch(`${API_URL}/repo/${idDepot}/tree`);
+      if (!res.ok) return;
+      const data = (await res.json()) as TreeResponse;
+      setTreeData(data);
+      setDepots((prev) =>
+        prev.map((d) =>
+          d.repo_id === idDepot
+            ? {
+                ...d,
+                nb_fichiers: Array.isArray(data.files) ? data.files.length : d.nb_fichiers,
+                nb_chunks: data.nb_chunks ?? d.nb_chunks,
+              }
+            : d
+        )
+      );
+    } catch {
+      // Silencieux si l'API n'est pas encore démarrée au montage
+    }
+  };
+
+  // Chargement initial des dépôts et historiques depuis localStorage
+  useEffect(() => {
+    try {
+      const depotsBruts = localStorage.getItem(STORAGE_DEPOTS);
+      if (depotsBruts) {
+        const parsed = JSON.parse(depotsBruts) as DepotInfo[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setDepots(parsed);
+        }
+      }
+
+      const histBruts = localStorage.getItem(STORAGE_HISTORIQUES);
+      if (histBruts) {
+        const parsed = JSON.parse(histBruts) as Record<string, MessageConversation[]>;
+        if (parsed && typeof parsed === "object") {
+          setHistoriques(parsed);
+          const convInitiale = parsed["test1"] ?? [];
+          if (convInitiale.length > 0) {
+            const dernier = convInitiale[convInitiale.length - 1];
+            setReponse(dernier.reponse);
+            setSources(dernier.sources ?? []);
+            setOutilUtilise(dernier.outil ?? null);
+          }
+        }
+      }
+    } catch {
+      // Ignore les données corrompues dans localStorage
+    } finally {
+      setStockageCharge(true);
+    }
+
+    void chargerArborescenceSilencieuse("test1");
+  }, []);
+
+  // Persiste la liste des dépôts à chaque mise à jour
+  useEffect(() => {
+    if (!stockageCharge) return;
+    try {
+      localStorage.setItem(STORAGE_DEPOTS, JSON.stringify(depots));
+    } catch {
+      // Ignore si quota localStorage dépassé
+    }
+  }, [depots, stockageCharge]);
+
+  // Persiste les historiques de conversation par dépôt à chaque mise à jour
+  useEffect(() => {
+    if (!stockageCharge) return;
+    try {
+      localStorage.setItem(STORAGE_HISTORIQUES, JSON.stringify(historiques));
+    } catch {
+      // Ignore si quota localStorage dépassé
+    }
+  }, [historiques, stockageCharge]);
 
   // Fait progresser visuellement les 3 étapes de l'agent pendant l'appel API
   useEffect(() => {
@@ -681,19 +907,117 @@ export default function Home() {
     };
   }, [uploadEnCours]);
 
-  // Copie le texte brut de la réponse dans le presse-papiers
-  const handleCopierReponse = async () => {
-    if (!reponse) return;
+  // Copie le texte brut d'une réponse dans le presse-papiers
+  const handleCopierReponse = async (texteACopier?: string, messageId?: string) => {
+    const cible = texteACopier ?? reponse;
+    if (!cible) return;
     try {
-      await navigator.clipboard.writeText(reponse);
-      setCopieEffectuee(true);
-      setTimeout(() => setCopieEffectuee(false), 2000);
+      await navigator.clipboard.writeText(cible);
+      if (messageId) {
+        setIdCopieActif(messageId);
+        setTimeout(() => setIdCopieActif(null), 2000);
+      } else {
+        setCopieEffectuee(true);
+        setTimeout(() => setCopieEffectuee(false), 2000);
+      }
     } catch {
       // Ignore si l'accès au presse-papiers est refusé par le navigateur
     }
   };
 
-  // Envoie la question à l'agent via POST /chat
+  // Exporte une réponse au format .txt (question, outil, réponse et sources)
+  const handleExporterReponse = (message?: MessageConversation) => {
+    const texteReponse = message?.reponse ?? reponse;
+    if (!texteReponse) return;
+
+    const outil = message?.outil ?? outilUtilise ?? "chercher_code";
+    const listeSources = message?.sources ?? sources;
+    const texteQuestion = message?.question ?? "";
+    const depot = depots.find((d) => d.repo_id === repoId);
+
+    const lignesSources =
+      listeSources.length > 0
+        ? listeSources
+            .map((s) => `- ${s.file}:${s.start_line}-${s.end_line}`)
+            .join("\n")
+        : "- Aucune source citée";
+
+    const contenu = [
+      "GENIUS AI — Export d'analyse",
+      `Dépôt : ${depot?.nom ?? repoId} (${repoId})`,
+      `Date : ${new Date().toLocaleString("fr-FR")}`,
+      `Outil : ${outil}`,
+      texteQuestion ? `\nQuestion :\n${texteQuestion}` : "",
+      `\nRéponse :\n${texteReponse}`,
+      `\nSources :\n${lignesSources}`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const blob = new Blob([contenu], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const lien = document.createElement("a");
+    lien.href = url;
+    lien.download = `genius-ai-${repoId}-${Date.now()}.txt`;
+    document.body.appendChild(lien);
+    lien.click();
+    lien.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  // Change le dépôt actif, restaure sa conversation et recharge son arborescence
+  const handleSelectionnerDepot = (depot: DepotInfo) => {
+    setRepoId(depot.repo_id);
+    setSidebarOuverteMobile(false);
+    setErreur(null);
+    setErreurUpload(null);
+    setSourceActive(null);
+    setTreeData(null);
+
+    const conv = historiques[depot.repo_id] ?? [];
+    if (conv.length > 0) {
+      const dernier = conv[conv.length - 1];
+      setReponse(dernier.reponse);
+      setSources(dernier.sources ?? []);
+      setOutilUtilise(dernier.outil ?? null);
+    } else {
+      setReponse(null);
+      setSources([]);
+      setOutilUtilise(null);
+    }
+
+    if (depot.nb_fichiers > 0) {
+      setProjetCharge({
+        repo_id: depot.repo_id,
+        nb_fichiers: depot.nb_fichiers,
+        nb_chunks: depot.nb_chunks ?? 0,
+      });
+      setNomArchive(depot.nom);
+    } else {
+      setProjetCharge(null);
+      setNomArchive(null);
+    }
+
+    void chargerArborescenceSilencieuse(depot.repo_id);
+  };
+
+  // Efface l'historique de conversation du dépôt actif
+  const handleNouvelleConversation = () => {
+    setHistoriques((prev) => {
+      const suivant = { ...prev };
+      delete suivant[repoId];
+      return suivant;
+    });
+    setReponse(null);
+    setSources([]);
+    setOutilUtilise(null);
+    setErreur(null);
+    setQuestion("");
+    setSourceActive(null);
+    setCopieEffectuee(false);
+  };
+
+  // Envoie la question à l'agent via POST /chat et l'ajoute à l'historique du dépôt actif
   const handleAnalyser = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
 
@@ -706,9 +1030,6 @@ export default function Home() {
     setChargement(true);
     setEtapeAnalyse(0);
     setErreur(null);
-    setReponse(null);
-    setSources([]);
-    setOutilUtilise(null);
     setCopieEffectuee(false);
 
     try {
@@ -735,9 +1056,31 @@ export default function Home() {
       }
 
       const data = (await res.json()) as ChatResponse;
+      const nouvellesSources = Array.isArray(data.sources) ? data.sources : [];
+      const outil = data.outil ?? null;
+
       setReponse(data.reponse);
-      setSources(Array.isArray(data.sources) ? data.sources : []);
-      setOutilUtilise(data.outil ?? null);
+      setSources(nouvellesSources);
+      setOutilUtilise(outil);
+      setQuestion("");
+
+      const nouveauMessage: MessageConversation = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        question: questionNettoyee,
+        reponse: data.reponse,
+        sources: nouvellesSources,
+        outil,
+        date: new Date().toISOString(),
+      };
+
+      setHistoriques((prev) => ({
+        ...prev,
+        [repoId]: [...(prev[repoId] ?? []), nouveauMessage],
+      }));
+
+      setTimeout(() => {
+        finConversationRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+      }, 120);
     } catch (err) {
       const message =
         err instanceof Error
@@ -756,6 +1099,7 @@ export default function Home() {
       return;
     }
 
+    setAfficherZoneUpload(true);
     setUploadEnCours(true);
     setEtapeUpload(0);
     setNomArchive(fichier.name);
@@ -784,8 +1128,20 @@ export default function Home() {
       }
 
       const data = (await res.json()) as UploadResponse;
+      const nouveauDepot: DepotInfo = {
+        repo_id: data.repo_id,
+        nom: fichier.name,
+        nb_fichiers: data.nb_fichiers,
+        nb_chunks: data.nb_chunks,
+        date: new Date().toISOString(),
+      };
+
       setEtapeUpload(3);
       setRepoId(data.repo_id);
+      setDepots((prev) => [
+        nouveauDepot,
+        ...prev.filter((d) => d.repo_id !== data.repo_id),
+      ]);
       setProjetCharge(data);
       setTreeData(null);
       setReponse(null);
@@ -793,6 +1149,8 @@ export default function Home() {
       setOutilUtilise(null);
       setSourceActive(null);
       setErreur(null);
+      setSidebarOuverteMobile(false);
+      void chargerArborescenceSilencieuse(data.repo_id);
     } catch (err) {
       const message =
         err instanceof Error
@@ -891,12 +1249,117 @@ export default function Home() {
   const lignes = contenuFichier.split(/\r?\n/);
   const nbExtraits = sources.length;
   const nbSourcesCitees = reponse ? compterSourcesCitees(reponse, sources) : 0;
+  const depotActif = depots.find((d) => d.repo_id === repoId) ?? {
+    repo_id: repoId,
+    nom: repoId,
+    nb_fichiers: 0,
+    date: "",
+  };
+  const conversationActive = historiques[repoId] ?? [];
+  const nbQuestionsDepot = conversationActive.length;
+  const messagesPrecedents =
+    conversationActive.length > 1 ? conversationActive.slice(0, -1) : [];
+  const dernierMessage =
+    conversationActive.length > 0
+      ? conversationActive[conversationActive.length - 1]
+      : null;
+
+  // Rendu réutilisable du contenu de la sidebar des dépôts
+  const renderContenuSidebar = () => (
+    <div className="flex h-full flex-col">
+      <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 px-4 py-4">
+        <div className="flex items-center gap-2">
+          <IconeDossier className="h-4 w-4 text-cyan-400" />
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+            Historique des dépôts
+          </h2>
+        </div>
+        <button
+          type="button"
+          onClick={() => setSidebarOuverteMobile(false)}
+          className="rounded-lg border border-slate-700/70 px-2 py-1 text-xs text-slate-400 transition hover:bg-slate-800 hover:text-white lg:hidden"
+        >
+          Fermer
+        </button>
+      </div>
+
+      <div className="p-3">
+        <button
+          type="button"
+          onClick={() => {
+            setAfficherZoneUpload(true);
+            setSidebarOuverteMobile(false);
+            inputZipRef.current?.click();
+          }}
+          className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-blue-500 to-cyan-500 px-3.5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-blue-500/20 transition hover:from-blue-400 hover:to-cyan-400"
+        >
+          <IconePlus className="h-4 w-4" />
+          <span>Nouveau projet</span>
+        </button>
+      </div>
+
+      <div className="flex-1 space-y-2 overflow-y-auto px-3 pb-4">
+        {depots.map((depot) => {
+          const estActif = depot.repo_id === repoId;
+          const nbQ = (historiques[depot.repo_id] ?? []).length;
+
+          return (
+            <button
+              key={depot.repo_id}
+              type="button"
+              onClick={() => handleSelectionnerDepot(depot)}
+              className={`w-full rounded-xl border p-3 text-left transition duration-200 ${
+                estActif
+                  ? "border-cyan-400/60 bg-cyan-500/15 shadow-md shadow-cyan-500/10"
+                  : "border-slate-800 bg-slate-900/50 hover:border-slate-700 hover:bg-slate-800/70"
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <p
+                  className={`truncate text-xs font-semibold ${
+                    estActif ? "text-cyan-200" : "text-slate-200"
+                  }`}
+                >
+                  {depot.nom}
+                </p>
+                {estActif && (
+                  <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.8)]" />
+                )}
+              </div>
+              <p className="mt-1 truncate font-mono text-[11px] text-slate-400">
+                {depot.repo_id}
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-400">
+                <span>
+                  {depot.nb_fichiers} fichier{depot.nb_fichiers > 1 ? "s" : ""}
+                </span>
+                {depot.date && (
+                  <>
+                    <span className="text-slate-600">·</span>
+                    <span>{formaterDateCourte(depot.date)}</span>
+                  </>
+                )}
+                {nbQ > 0 && (
+                  <>
+                    <span className="text-slate-600">·</span>
+                    <span className="text-cyan-300/90">
+                      {nbQ} q.
+                    </span>
+                  </>
+                )}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
 
   return (
     <div
       className={`${inter.className} relative flex min-h-screen flex-col overflow-x-clip bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 text-slate-100`}
     >
-      {/* Animations CSS personnalisées (fade-in, stagger, slide-in, points pulsants) */}
+      {/* Animations CSS personnalisées (fade-in, stagger, slide-in gauche/droite, points pulsants) */}
       <style>{`
         @keyframes geniusFadeInUp {
           from {
@@ -912,6 +1375,16 @@ export default function Home() {
           from {
             opacity: 0.6;
             transform: translateX(100%);
+          }
+          to {
+            opacity: 1;
+            transform: translateX(0);
+          }
+        }
+        @keyframes geniusSlideInLeft {
+          from {
+            opacity: 0.6;
+            transform: translateX(-100%);
           }
           to {
             opacity: 1;
@@ -934,6 +1407,9 @@ export default function Home() {
         .animate-slide-in-right {
           animation: geniusSlideInRight 300ms cubic-bezier(0.16, 1, 0.3, 1) both;
         }
+        .animate-slide-in-left {
+          animation: geniusSlideInLeft 280ms cubic-bezier(0.16, 1, 0.3, 1) both;
+        }
         .genius-dot {
           animation: geniusPulseDot 1.2s infinite ease-in-out;
         }
@@ -942,30 +1418,99 @@ export default function Home() {
       {/* Halo lumineux décoratif discret en arrière-plan */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-x-0 top-0 -z-0 mx-auto h-80 max-w-4xl rounded-full bg-cyan-500/10 blur-3xl"
+        className="pointer-events-none fixed inset-x-0 top-0 -z-0 mx-auto h-80 max-w-4xl rounded-full bg-cyan-500/10 blur-3xl"
       />
 
-      <div className="relative z-10 mx-auto flex w-full max-w-5xl flex-1 flex-col px-4 py-10 sm:px-6 lg:py-14">
-        {/* 1. Header : badge, logo, titre dégradé et sous-titre */}
-        <header className="animate-fade-in-up mb-10 flex flex-col items-center text-center">
-          <span className="mb-5 inline-flex items-center gap-2 rounded-full border border-cyan-400/50 bg-cyan-500/10 px-4 py-1.5 text-xs font-medium tracking-wide text-cyan-300 backdrop-blur-md">
-            <span className="h-2 w-2 rounded-full bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.8)]" />
-            Agent IA · Hackathon ISI 2026
-          </span>
+      {/* Header fixe avec nom du dépôt actif, compteur et actions rapides */}
+      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/85 backdrop-blur-xl">
+        <div className="flex h-16 items-center justify-between gap-3 px-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setSidebarOuverteMobile(true)}
+              aria-label="Ouvrir l'historique des dépôts"
+              className="rounded-xl border border-slate-700/70 bg-slate-900/80 p-2 text-slate-300 transition hover:border-cyan-400/60 hover:text-cyan-200 lg:hidden"
+            >
+              <IconeMenu className="h-5 w-5" />
+            </button>
 
-          <div className="flex items-center gap-3.5">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-cyan-400/30 bg-gradient-to-br from-blue-500/20 to-cyan-500/20 text-cyan-300 shadow-lg shadow-cyan-500/10 backdrop-blur-md">
-              <IconeGenius className="h-7 w-7" />
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-cyan-400/30 bg-gradient-to-br from-blue-500/20 to-cyan-500/20 text-cyan-300">
+              <IconeGenius className="h-5 w-5" />
             </div>
-            <h1 className="bg-gradient-to-r from-blue-400 to-cyan-400 bg-clip-text text-4xl font-bold tracking-tight text-transparent sm:text-5xl">
-              GENIUS AI
-            </h1>
+
+            <div className="min-w-0">
+              <h1 className="bg-gradient-to-r from-blue-400 to-cyan-400 bg-clip-text text-lg font-bold tracking-tight text-transparent sm:text-xl">
+                GENIUS AI
+              </h1>
+            </div>
+
+            <span className="hidden items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/10 px-3 py-1 text-xs font-medium text-cyan-200 sm:inline-flex">
+              <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
+              Dépôt actif : <span className="max-w-[160px] truncate font-mono">{depotActif.nom}</span>
+            </span>
           </div>
 
-          <p className="mt-4 max-w-2xl text-base text-slate-300 sm:text-lg">
-            L&apos;agent intelligent pour comprendre, analyser et faire évoluer ton code
-          </p>
-        </header>
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="hidden rounded-full border border-slate-700/70 bg-slate-900/80 px-3 py-1 font-mono text-[11px] text-slate-300 md:inline-flex">
+              {nbQuestionsDepot} question{nbQuestionsDepot > 1 ? "s" : ""}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => void handleVoirArborescence()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-900/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-400/60 hover:bg-slate-800 hover:text-cyan-200"
+            >
+              <IconeFichier className="h-3.5 w-3.5 text-cyan-400" />
+              <span className="hidden sm:inline">Voir l&apos;arborescence</span>
+              <span className="sm:hidden">Arbre</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Corps principal : Sidebar gauche (fixe desktop, repliable mobile) + Zone d'analyse */}
+      <div className="relative z-10 flex flex-1">
+        {/* Sidebar gauche desktop */}
+        <aside className="hidden w-72 shrink-0 border-r border-slate-800/80 bg-slate-950/60 backdrop-blur-xl lg:block">
+          <div className="sticky top-16 h-[calc(100vh-4rem)]">{renderContenuSidebar()}</div>
+        </aside>
+
+        {/* Sidebar gauche mobile (tiroir slide-in) */}
+        {sidebarOuverteMobile && (
+          <div className="fixed inset-0 z-50 flex lg:hidden">
+            <div
+              onClick={() => setSidebarOuverteMobile(false)}
+              aria-hidden="true"
+              className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm"
+            />
+            <aside className="animate-slide-in-left relative z-10 h-full w-72 max-w-[85vw] border-r border-slate-700/60 bg-slate-950/95 shadow-2xl backdrop-blur-xl">
+              {renderContenuSidebar()}
+            </aside>
+          </div>
+        )}
+
+        {/* Zone principale d'analyse et de conversation */}
+        <main className="mx-auto flex w-full max-w-4xl flex-1 flex-col px-4 py-6 sm:px-6 lg:py-8">
+          {/* En-tête introductif compact */}
+          <div className="animate-fade-in-up mb-6 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-sm text-slate-300 sm:text-base">
+                L&apos;agent intelligent pour comprendre, analyser et faire évoluer ton code
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-2 sm:hidden">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-0.5 text-[11px] font-medium text-cyan-200">
+                  <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
+                  Dépôt actif : {depotActif.nom}
+                </span>
+                <span className="rounded-full border border-slate-700/70 bg-slate-900/80 px-2.5 py-0.5 font-mono text-[11px] text-slate-300">
+                  {nbQuestionsDepot} q.
+                </span>
+              </div>
+            </div>
+            <span className="inline-flex items-center gap-2 rounded-full border border-cyan-400/40 bg-cyan-500/10 px-3 py-1 text-[11px] font-medium tracking-wide text-cyan-300">
+              Agent IA · Hackathon ISI 2026
+            </span>
+          </div>
 
         {/* Zone d'upload professionnelle + Carte Projet actif */}
         <section
@@ -1243,9 +1788,124 @@ export default function Home() {
           </div>
         )}
 
-        {/* 3. Zone de réponse */}
+        {/* 2. Historique des échanges précédents du dépôt actif */}
+        {messagesPrecedents.length > 0 && (
+          <section className="mb-6 space-y-4">
+            <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              Échanges précédents ({messagesPrecedents.length})
+            </p>
+            {messagesPrecedents.map((msg) => {
+              const styleMsg =
+                (msg.outil && STYLES_OUTILS[msg.outil]) ||
+                STYLES_OUTILS.chercher_code;
+              const estCopieMsg = idCopieActif === msg.id;
+
+              return (
+                <div key={msg.id} className="animate-fade-in-up space-y-2.5">
+                  <div className="rounded-xl border border-slate-700/60 bg-slate-900/70 px-4 py-3 text-sm text-slate-100">
+                    <span className="mr-2 font-mono text-[11px] font-semibold uppercase text-cyan-400">
+                      Question
+                    </span>
+                    <span>{msg.question}</span>
+                  </div>
+
+                  <article
+                    className={`rounded-2xl border p-5 shadow-xl backdrop-blur-xl ${styleMsg.carte}`}
+                  >
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-slate-700/50 pb-3">
+                      <div className="flex items-center gap-2.5">
+                        <span className={`text-sm font-bold ${styleMsg.titreCouleur}`}>
+                          {styleMsg.titre}
+                        </span>
+                        {msg.outil && (
+                          <span
+                            className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${styleMsg.badge}`}
+                          >
+                            {msg.outil}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopierReponse(msg.reponse, msg.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-700/70 bg-slate-950/60 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition hover:border-slate-500 hover:bg-slate-800 hover:text-white"
+                        >
+                          {estCopieMsg ? (
+                            <>
+                              <IconeCheck className="h-3 w-3 text-emerald-400" />
+                              <span className="text-emerald-300">Copié</span>
+                            </>
+                          ) : (
+                            <>
+                              <IconeCopier className="h-3 w-3 text-slate-400" />
+                              <span>Copier</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleExporterReponse(msg)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-700/70 bg-slate-950/60 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition hover:border-cyan-400/60 hover:bg-slate-800 hover:text-cyan-200"
+                        >
+                          <IconeTelecharger className="h-3 w-3 text-cyan-400" />
+                          <span>.txt</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <ReponseFormatee
+                      texte={msg.reponse}
+                      etapeBadgeClass={styleMsg.etapeBadge}
+                    />
+
+                    {msg.sources.length > 0 && (
+                      <div className="mt-4 flex flex-wrap gap-2 border-t border-slate-700/50 pt-3">
+                        {msg.sources.map((source, idx) => (
+                          <button
+                            key={`${msg.id}-${source.file}-${idx}`}
+                            type="button"
+                            onClick={() =>
+                              handleOuvrirSource({
+                                ...source,
+                                outil: msg.outil ?? undefined,
+                                erreur: msg.outil === "analyser_erreur",
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/70 bg-slate-950/60 px-2.5 py-1 font-mono text-[11px] text-slate-200 transition hover:scale-105 hover:border-cyan-400"
+                          >
+                            <IconeFichier className="h-3 w-3 shrink-0 text-cyan-400" />
+                            <span>{source.file}</span>
+                            <span className="text-cyan-300">
+                              L.{source.start_line}
+                              {source.end_line !== source.start_line
+                                ? `-${source.end_line}`
+                                : ""}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </article>
+                </div>
+              );
+            })}
+          </section>
+        )}
+
+        {/* 3. Zone de réponse active */}
         {reponse !== null && (
-          <section className="animate-fade-in-up mt-6 space-y-3">
+          <section className="animate-fade-in-up mb-6 space-y-3">
+            {dernierMessage?.question && (
+              <div className="rounded-xl border border-slate-700/60 bg-slate-900/75 px-4 py-3 text-sm text-slate-100">
+                <span className="mr-2 font-mono text-[11px] font-semibold uppercase text-cyan-400">
+                  Question
+                </span>
+                <span>{dernierMessage.question}</span>
+              </div>
+            )}
+
             {/* Résumé métrique et outil utilisé au-dessus de la réponse */}
             <div className="flex flex-wrap items-center gap-2 px-1 text-xs font-medium text-slate-400">
               <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-700/60 bg-slate-900/60 px-3 py-1 backdrop-blur-md">
@@ -1297,23 +1957,34 @@ export default function Home() {
                       </h2>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => void handleCopierReponse()}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-slate-500 hover:bg-slate-800 hover:text-white"
-                    >
-                      {copieEffectuee ? (
-                        <>
-                          <IconeCheck className="h-3.5 w-3.5 text-emerald-400" />
-                          <span className="text-emerald-300">Copié !</span>
-                        </>
-                      ) : (
-                        <>
-                          <IconeCopier className="h-3.5 w-3.5 text-slate-400" />
-                          <span>Copier la réponse</span>
-                        </>
-                      )}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopierReponse()}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-slate-500 hover:bg-slate-800 hover:text-white"
+                      >
+                        {copieEffectuee ? (
+                          <>
+                            <IconeCheck className="h-3.5 w-3.5 text-emerald-400" />
+                            <span className="text-emerald-300">Copié !</span>
+                          </>
+                        ) : (
+                          <>
+                            <IconeCopier className="h-3.5 w-3.5 text-slate-400" />
+                            <span>Copier la réponse</span>
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleExporterReponse(dernierMessage ?? undefined)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-cyan-400/60 hover:bg-slate-800 hover:text-cyan-200"
+                      >
+                        <IconeTelecharger className="h-3.5 w-3.5 text-cyan-400" />
+                        <span>Exporter la réponse</span>
+                      </button>
+                    </div>
                   </div>
 
                   <ReponseFormatee
@@ -1367,8 +2038,29 @@ export default function Home() {
           </section>
         )}
 
+        <div ref={finConversationRef} />
+
+        {/* Barre d'actions de conversation */}
+        {conversationActive.length > 0 && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-1 text-xs">
+            <span className="text-slate-400">
+              {nbQuestionsDepot} question{nbQuestionsDepot > 1 ? "s" : ""} posée
+              {nbQuestionsDepot > 1 ? "s" : ""} sur{" "}
+              <span className="font-mono text-cyan-300">{depotActif.nom}</span>
+            </span>
+            <button
+              type="button"
+              onClick={handleNouvelleConversation}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-900/70 px-3 py-1.5 font-medium text-slate-300 transition hover:border-red-400/50 hover:bg-red-950/40 hover:text-red-200"
+            >
+              <IconeTrash className="h-3.5 w-3.5" />
+              <span>Nouvelle conversation</span>
+            </button>
+          </div>
+        )}
+
         {/* 5. Footer discret avec légende des outils de l'agent */}
-        <footer className="mt-auto space-y-1.5 pt-12 text-center text-xs text-slate-500">
+        <footer className="mt-auto space-y-1.5 pt-10 text-center text-xs text-slate-500">
           <p>GENIUS AI — Hackathon Agents IA ISI 2026</p>
           <p className="font-mono text-[11px] text-slate-500/90">
             {OUTILS_AGENT.map((outil, index) => (
@@ -1381,6 +2073,7 @@ export default function Home() {
             ))}
           </p>
         </footer>
+        </main>
       </div>
 
       {/* 4. Panneau latéral (slide-in depuis la droite) pour inspecter le fichier source */}
