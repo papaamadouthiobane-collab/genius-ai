@@ -1,7 +1,9 @@
 "use client";
 
 import { Inter } from "next/font/google";
-import { FormEvent, ReactNode, useEffect, useRef, useState } from "react";
+import { FormEvent, MouseEvent as ReactMouseEvent, ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { ConfirmDeleteDialog } from "./_components/ConfirmDeleteDialog";
+import { NotificationState, NotificationType, ToastNotification } from "./_components/ToastNotification";
 
 // Police Inter chargée via next/font/google (fallback system-ui automatique)
 const inter = Inter({
@@ -15,6 +17,10 @@ const API_URL = "http://localhost:8000";
 // Clés de persistance dans localStorage
 const STORAGE_DEPOTS = "genius_ai_depots_v1";
 const STORAGE_HISTORIQUES = "genius_ai_historiques_v1";
+const STORAGE_SIDEBAR_REPLIEE = "genius_ai_sidebar_repliee_v1";
+
+// Durée d'affichage du toast d'annulation après la suppression d'un traitement
+const DUREE_ANNULATION_MS = 6000;
 
 // Étapes affichées pendant l'analyse de l'agent
 const ETAPES_ANALYSE = [
@@ -43,6 +49,174 @@ function formaterDateCourte(isoDate?: string): string {
     month: "2-digit",
     year: "numeric",
   });
+}
+
+// Formate l'heure locale (HH:mm) d'une date ISO
+function formaterHeure(isoDate?: string): string {
+  const date = isoDate ? new Date(isoDate) : new Date();
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleTimeString("fr-FR", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+// Formate une date et heure complètes pour les détails d'un résultat rouvert
+function formaterDateComplete(isoDate?: string): string {
+  const date = isoDate ? new Date(isoDate) : new Date();
+  if (Number.isNaN(date.getTime())) return "—";
+  return `${formaterDateCourte(isoDate)} à ${formaterHeure(isoDate)}`;
+}
+
+// Normalise un texte pour la recherche insensible à la casse et aux accents
+function normaliserTexte(valeur: string): string {
+  return valeur
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
+// Génère un titre court et lisible à partir d'une question utilisateur
+function genererTitreTraitement(question: string): string {
+  const propre = question.replace(/\s+/g, " ").trim();
+  if (!propre) return "Analyse sans titre";
+  return propre.length > 64 ? `${propre.slice(0, 61).trimEnd()}…` : propre;
+}
+
+// Formate un nombre de traitements en français
+function formaterNbTraitements(count: number): string {
+  return `${count} traitement${count > 1 ? "s" : ""}`;
+}
+
+// Génère un nom de fichier d'export horodaté (appelé uniquement depuis un événement utilisateur)
+function genererNomExport(prefixe: string): string {
+  return `${prefixe}-${Date.now()}.txt`;
+}
+
+// Retourne la clé et le libellé de regroupement par date calendaire locale
+function obtenirGroupeDate(isoDate?: string): { cle: string; label: string; ordre: number } {
+  const date = isoDate ? new Date(isoDate) : new Date();
+  if (Number.isNaN(date.getTime())) {
+    return { cle: "inconnue", label: "Date inconnue", ordre: 0 };
+  }
+
+  const jourDebut = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const aujourdhui = new Date();
+  const aujourdhuiDebut = new Date(
+    aujourdhui.getFullYear(),
+    aujourdhui.getMonth(),
+    aujourdhui.getDate()
+  );
+  const diffJours = Math.round(
+    (aujourdhuiDebut.getTime() - jourDebut.getTime()) / (1000 * 60 * 60 * 24)
+  );
+
+  const cle = `${jourDebut.getFullYear()}-${String(jourDebut.getMonth() + 1).padStart(2, "0")}-${String(
+    jourDebut.getDate()
+  ).padStart(2, "0")}`;
+
+  if (diffJours === 0) {
+    return { cle, label: "Aujourd'hui", ordre: jourDebut.getTime() };
+  }
+  if (diffJours === 1) {
+    return { cle, label: "Hier", ordre: jourDebut.getTime() };
+  }
+
+  const label = jourDebut.toLocaleDateString("fr-FR", {
+    day: "numeric",
+    month: "long",
+    year: jourDebut.getFullYear() !== aujourdhui.getFullYear() ? "numeric" : undefined,
+  });
+
+  return {
+    cle,
+    label: label.charAt(0).toUpperCase() + label.slice(1),
+    ordre: jourDebut.getTime(),
+  };
+}
+
+// Statut d'exécution d'un traitement enregistré dans l'historique
+type StatutTraitement = "reussi" | "en_cours" | "echoue";
+
+// Styles visuels (texte explicite + couleurs + indicateur) pour chaque statut
+const STYLES_STATUTS: Record<
+  StatutTraitement,
+  {
+    label: string;
+    badge: string;
+    dot: string;
+  }
+> = {
+  reussi: {
+    label: "Réussi",
+    badge: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+    dot: "bg-emerald-400",
+  },
+  en_cours: {
+    label: "En cours",
+    badge: "border-cyan-500/40 bg-cyan-500/15 text-cyan-200",
+    dot: "bg-cyan-400 animate-pulse",
+  },
+  echoue: {
+    label: "Échoué",
+    badge: "border-red-500/45 bg-red-500/15 text-red-300",
+    dot: "bg-red-400",
+  },
+};
+
+// Représente une demande de confirmation de suppression affichée dans <dialog>
+type ModalSuppressionState =
+  | {
+      type: "vider_historique";
+      repoId: string;
+      repoNom: string;
+      nbTraitements: number;
+    }
+  | {
+      type: "tout_effacer";
+      nbDepots: number;
+      nbTraitements: number;
+    }
+  | {
+      type: "supprimer_depot";
+      depot: DepotInfo;
+      nbTraitements: number;
+    };
+
+// Retourne le statut d'un message (compatibilité avec les anciens enregistrements)
+function obtenirStatutTraitement(msg: MessageConversation): StatutTraitement {
+  if (msg.statut === "en_cours" || msg.statut === "echoue" || msg.statut === "reussi") {
+    return msg.statut;
+  }
+  return msg.erreur ? "echoue" : "reussi";
+}
+
+// Regroupe une liste de traitements par date (les plus récents en premier)
+function regrouperTraitementsParDate(
+  liste: MessageConversation[]
+): Array<{ cle: string; label: string; items: MessageConversation[] }> {
+  const tries = [...liste].sort((a, b) => {
+    const ta = new Date(a.date).getTime();
+    const tb = new Date(b.date).getTime();
+    return (Number.isNaN(tb) ? 0 : tb) - (Number.isNaN(ta) ? 0 : ta);
+  });
+
+  const groupes = new Map<
+    string,
+    { cle: string; label: string; ordre: number; items: MessageConversation[] }
+  >();
+
+  for (const item of tries) {
+    const { cle, label, ordre } = obtenirGroupeDate(item.date);
+    const existant = groupes.get(cle);
+    if (existant) {
+      existant.items.push(item);
+    } else {
+      groupes.set(cle, { cle, label, ordre, items: [item] });
+    }
+  }
+
+  return Array.from(groupes.values()).sort((a, b) => b.ordre - a.ordre);
 }
 
 // Représente une source retournée par POST /chat
@@ -163,14 +337,17 @@ interface DepotInfo {
   date: string;
 }
 
-// Représente un échange question/réponse dans l'historique d'un dépôt
+// Représente un échange question/réponse (traitement) dans l'historique d'un dépôt
 interface MessageConversation {
   id: string;
+  titre?: string;
   question: string;
   reponse: string;
   sources: Source[];
   outil: string | null;
   date: string;
+  statut?: StatutTraitement;
+  erreur?: string;
 }
 
 // Compte combien de sources retournées sont réellement citées dans la réponse
@@ -784,18 +961,170 @@ function IconeTrash({ className = "h-3.5 w-3.5" }: { className?: string }) {
   );
 }
 
+// Icône SVG horloge pour le volet d'historique
+function IconeHistorique({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
+      <path d="M12 7v5l3 2" />
+    </svg>
+  );
+}
+
+// Icône SVG panneau latéral (replier / déplier)
+function IconePanneau({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <rect x="3" y="3" width="18" height="18" rx="2" />
+      <line x1="9" y1="3" x2="9" y2="21" />
+    </svg>
+  );
+}
+
+// Icône SVG loupe pour les champs de recherche
+function IconeRecherche({ className = "h-3.5 w-3.5" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <circle cx="11" cy="11" r="8" />
+      <line x1="21" y1="21" x2="16.65" y2="16.65" />
+    </svg>
+  );
+}
+
+// Icône SVG croix cerclée pour le statut échoué
+function IconeErreurRond({ className = "h-3.5 w-3.5" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="10" />
+      <line x1="15" y1="9" x2="9" y2="15" />
+      <line x1="9" y1="9" x2="15" y2="15" />
+    </svg>
+  );
+}
+
 export default function Home() {
   const inputZipRef = useRef<HTMLInputElement>(null);
   const finConversationRef = useRef<HTMLDivElement>(null);
+  const triggerSuppressionRef = useRef<HTMLElement | null>(null);
+  const notificationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dernierSupprimeRef = useRef<{
+    repoId: string;
+    message: MessageConversation;
+    index: number;
+    etaitSelectionne: boolean;
+  } | null>(null);
+  const notificationSeqRef = useRef(0);
+
   const [repoId, setRepoId] = useState("test1");
   const [depots, setDepots] = useState<DepotInfo[]>([DEPOT_PAR_DEFAUT]);
   const [historiques, setHistoriques] = useState<Record<string, MessageConversation[]>>({});
   const [stockageCharge, setStockageCharge] = useState(false);
   const [sidebarOuverteMobile, setSidebarOuverteMobile] = useState(false);
+  const [sidebarRepliee, setSidebarRepliee] = useState(false);
+  const [ongletSidebar, setOngletSidebar] = useState<"historique" | "depots">("historique");
   const [filtreDepots, setFiltreDepots] = useState("");
+  const [filtreHistorique, setFiltreHistorique] = useState("");
   const [filtreArbre, setFiltreArbre] = useState("");
   const [depotEnRenommage, setDepotEnRenommage] = useState<string | null>(null);
   const [nouveauNomDepot, setNouveauNomDepot] = useState("");
+  const [traitementSelectionneId, setTraitementSelectionneId] = useState<string | null>(null);
+  const [modalSuppression, setModalSuppression] = useState<ModalSuppressionState | null>(null);
+  const [notification, setNotification] = useState<NotificationState | null>(null);
+
+  const afficherNotification = useCallback(
+    (
+      type: NotificationType,
+      message: string,
+      options?: { actionLabel?: string; onAction?: () => void; durationMs?: number }
+    ) => {
+      if (notificationTimerRef.current) {
+        clearTimeout(notificationTimerRef.current);
+        notificationTimerRef.current = null;
+      }
+
+      notificationSeqRef.current += 1;
+      const durationMs = options?.durationMs ?? 4500;
+      setNotification({
+        id: notificationSeqRef.current,
+        type,
+        message,
+        actionLabel: options?.actionLabel,
+        onAction: options?.onAction,
+        durationMs,
+      });
+
+      notificationTimerRef.current = setTimeout(() => {
+        setNotification(null);
+        notificationTimerRef.current = null;
+      }, durationMs);
+    },
+    []
+  );
+
+  const fermerNotification = useCallback(() => {
+    if (notificationTimerRef.current) {
+      clearTimeout(notificationTimerRef.current);
+      notificationTimerRef.current = null;
+    }
+    setNotification(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (notificationTimerRef.current) {
+        clearTimeout(notificationTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Ferme le tiroir mobile avec la touche Échap
+  useEffect(() => {
+    if (!sidebarOuverteMobile) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSidebarOuverteMobile(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [sidebarOuverteMobile]);
 
   const [uploadEnCours, setUploadEnCours] = useState(false);
   const [etapeUpload, setEtapeUpload] = useState(0);
@@ -849,39 +1178,79 @@ export default function Home() {
     }
   };
 
-  // Chargement initial des dépôts et historiques depuis localStorage
+  // Chargement initial des dépôts, historiques et préférence de volet depuis localStorage
   useEffect(() => {
-    try {
-      const depotsBruts = localStorage.getItem(STORAGE_DEPOTS);
-      if (depotsBruts) {
-        const parsed = JSON.parse(depotsBruts) as DepotInfo[];
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setDepots(parsed);
-        }
-      }
+    let actif = true;
 
-      const histBruts = localStorage.getItem(STORAGE_HISTORIQUES);
-      if (histBruts) {
-        const parsed = JSON.parse(histBruts) as Record<string, MessageConversation[]>;
-        if (parsed && typeof parsed === "object") {
-          setHistoriques(parsed);
-          const convInitiale = parsed["test1"] ?? [];
-          if (convInitiale.length > 0) {
-            const dernier = convInitiale[convInitiale.length - 1];
-            setReponse(dernier.reponse);
-            setSources(dernier.sources ?? []);
-            setOutilUtilise(dernier.outil ?? null);
+    queueMicrotask(() => {
+      if (!actif) return;
+      try {
+        const replieeBrute = localStorage.getItem(STORAGE_SIDEBAR_REPLIEE);
+        if (replieeBrute === "true") {
+          setSidebarRepliee(true);
+        }
+
+        const depotsBruts = localStorage.getItem(STORAGE_DEPOTS);
+        if (depotsBruts) {
+          const parsed = JSON.parse(depotsBruts) as DepotInfo[];
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setDepots(parsed);
           }
         }
-      }
-    } catch {
-      // Ignore les données corrompues dans localStorage
-    } finally {
-      setStockageCharge(true);
-    }
 
-    void chargerArborescenceSilencieuse("test1");
+        const histBruts = localStorage.getItem(STORAGE_HISTORIQUES);
+        if (histBruts) {
+          const parsed = JSON.parse(histBruts) as Record<string, MessageConversation[]>;
+          if (parsed && typeof parsed === "object") {
+            // Normalise d'éventuels traitements restés « en cours » après un rechargement
+            const normalise: Record<string, MessageConversation[]> = {};
+            for (const [id, liste] of Object.entries(parsed)) {
+              if (!Array.isArray(liste)) continue;
+              normalise[id] = liste.map((m) =>
+                m.statut === "en_cours"
+                  ? {
+                      ...m,
+                      statut: "echoue" as StatutTraitement,
+                      erreur: m.erreur ?? "Analyse interrompue avant la fin.",
+                    }
+                  : m
+              );
+            }
+            setHistoriques(normalise);
+            const convInitiale = normalise["test1"] ?? [];
+            if (convInitiale.length > 0) {
+              const dernier = convInitiale[convInitiale.length - 1];
+              if (obtenirStatutTraitement(dernier) === "reussi") {
+                setReponse(dernier.reponse);
+                setSources(dernier.sources ?? []);
+                setOutilUtilise(dernier.outil ?? null);
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore les données corrompues dans localStorage
+      } finally {
+        setStockageCharge(true);
+      }
+
+      void chargerArborescenceSilencieuse("test1");
+    });
+
+    return () => {
+      actif = false;
+    };
   }, []);
+
+  // Persiste l'état replié / déplié du volet latéral sur desktop
+  useEffect(() => {
+    if (!stockageCharge) return;
+    try {
+      localStorage.setItem(STORAGE_SIDEBAR_REPLIEE, String(sidebarRepliee));
+    } catch {
+      // Ignore si quota localStorage dépassé
+    }
+  }, [sidebarRepliee, stockageCharge]);
 
   // Persiste les dépôts dans localStorage
   useEffect(() => {
@@ -987,7 +1356,7 @@ export default function Home() {
       .filter(Boolean)
       .join("\n");
 
-    telechargerTxt(`genius-ai-${repoId}-${Date.now()}.txt`, contenu);
+    telechargerTxt(genererNomExport(`genius-ai-${repoId}`), contenu);
   };
 
   // Exporte la conversation complète du dépôt actif au format .txt
@@ -1026,17 +1395,21 @@ export default function Home() {
   const handleSelectionnerDepot = (depot: DepotInfo) => {
     setRepoId(depot.repo_id);
     setSidebarOuverteMobile(false);
+    setTraitementSelectionneId(null);
+    setFiltreHistorique("");
     setErreur(null);
     setErreurUpload(null);
     setSourceActive(null);
     setTreeData(null);
 
     const conv = historiques[depot.repo_id] ?? [];
-    if (conv.length > 0) {
-      const dernier = conv[conv.length - 1];
-      setReponse(dernier.reponse);
-      setSources(dernier.sources ?? []);
-      setOutilUtilise(dernier.outil ?? null);
+    const dernierReussi = [...conv]
+      .reverse()
+      .find((m) => obtenirStatutTraitement(m) === "reussi");
+    if (dernierReussi) {
+      setReponse(dernierReussi.reponse);
+      setSources(dernierReussi.sources ?? []);
+      setOutilUtilise(dernierReussi.outil ?? null);
     } else {
       setReponse(null);
       setSources([]);
@@ -1079,14 +1452,86 @@ export default function Home() {
     setNouveauNomDepot("");
   };
 
-  // Efface l'historique de conversation d'un dépôt spécifique
-  const handleViderHistoriqueDepot = (idDepot: string) => {
-    setHistoriques((prev) => {
-      const suivant = { ...prev };
-      delete suivant[idDepot];
-      return suivant;
+  // Rouvre un traitement enregistré sans relancer l'analyse
+  const handleRouvrirTraitement = (msg: MessageConversation) => {
+    setTraitementSelectionneId(msg.id);
+    setSourceActive(null);
+    setCopieEffectuee(false);
+    setErreur(null);
+    const statut = obtenirStatutTraitement(msg);
+    if (statut === "reussi") {
+      setReponse(msg.reponse);
+      setSources(msg.sources ?? []);
+      setOutilUtilise(msg.outil ?? null);
+    }
+    setSidebarOuverteMobile(false);
+  };
+
+  // Revient à la vue conversation complète du dépôt actif
+  const handleRevenirConversation = () => {
+    setTraitementSelectionneId(null);
+    const conv = historiques[repoId] ?? [];
+    const dernierReussi = [...conv]
+      .reverse()
+      .find((m) => obtenirStatutTraitement(m) === "reussi");
+    if (dernierReussi) {
+      setReponse(dernierReussi.reponse);
+      setSources(dernierReussi.sources ?? []);
+      setOutilUtilise(dernierReussi.outil ?? null);
+    } else {
+      setReponse(null);
+      setSources([]);
+      setOutilUtilise(null);
+    }
+  };
+
+  // Persiste explicitement un dictionnaire d'historiques afin de détecter les échecs
+  const sauvegarderHistoriquesLocal = (
+    donnees: Record<string, MessageConversation[]>
+  ): { ok: boolean; message?: string } => {
+    try {
+      localStorage.setItem(STORAGE_HISTORIQUES, JSON.stringify(donnees));
+      return { ok: true };
+    } catch (err) {
+      const detail =
+        err instanceof Error ? err.message : "Stockage local indisponible.";
+      return { ok: false, message: detail };
+    }
+  };
+
+  // Ouvre la modale <dialog> pour vider l'historique d'un dépôt
+  const demanderViderHistorique = (
+    idDepot: string,
+    event: ReactMouseEvent<HTMLButtonElement>
+  ) => {
+    triggerSuppressionRef.current = event.currentTarget;
+    const depot = depots.find((d) => d.repo_id === idDepot);
+    const nbTraitements = (historiques[idDepot] ?? []).length;
+    setModalSuppression({
+      type: "vider_historique",
+      repoId: idDepot,
+      repoNom: depot?.nom ?? idDepot,
+      nbTraitements,
     });
+  };
+
+  // Efface l'historique de conversation d'un dépôt spécifique (appelé après confirmation)
+  const executerViderHistoriqueDepot = (idDepot: string, nbTraitements: number) => {
+    const suivant = { ...historiques };
+    delete suivant[idDepot];
+    const res = sauvegarderHistoriquesLocal(suivant);
+    if (!res.ok) {
+      afficherNotification(
+        "erreur",
+        `Échec de la suppression de l'historique : ${res.message ?? "erreur inconnue."}`
+      );
+      return;
+    }
+
+    setHistoriques(suivant);
+    dernierSupprimeRef.current = null;
     if (idDepot === repoId) {
+      setTraitementSelectionneId(null);
       setReponse(null);
       setSources([]);
       setOutilUtilise(null);
@@ -1095,45 +1540,128 @@ export default function Home() {
       setSourceActive(null);
       setCopieEffectuee(false);
     }
-  };
-
-  // Supprime un échange individuel de la conversation du dépôt actif
-  const handleSupprimerMessage = (messageId: string) => {
-    setHistoriques((prev) => {
-      const actuelle = prev[repoId] ?? [];
-      const filtree = actuelle.filter((m) => m.id !== messageId);
-
-      if (filtree.length > 0) {
-        const dernier = filtree[filtree.length - 1];
-        setReponse(dernier.reponse);
-        setSources(dernier.sources ?? []);
-        setOutilUtilise(dernier.outil ?? null);
-      } else {
-        setReponse(null);
-        setSources([]);
-        setOutilUtilise(null);
-      }
-
-      return { ...prev, [repoId]: filtree };
-    });
-  };
-
-  // Supprime un dépôt de localStorage et tente une suppression côté API si disponible
-  const handleSupprimerDepot = (depot: DepotInfo) => {
-    const confirme = window.confirm(
-      `Supprimer le dépôt « ${depot.nom} » (${depot.repo_id}) et son historique ?`
+    afficherNotification(
+      "succes",
+      `Historique supprimé (${formaterNbTraitements(nbTraitements)}).`
     );
-    if (!confirme) return;
+  };
 
-    const restants = depots.filter((d) => d.repo_id !== depot.repo_id);
-    const nouveauxDepots = restants.length > 0 ? restants : [DEPOT_PAR_DEFAUT];
+  // Restaure le dernier traitement supprimé individuellement
+  const restaurerDernierTraitement = () => {
+    const archive = dernierSupprimeRef.current;
+    if (!archive) return;
+    dernierSupprimeRef.current = null;
 
-    setDepots(nouveauxDepots);
     setHistoriques((prev) => {
-      const suivant = { ...prev };
-      delete suivant[depot.repo_id];
+      const actuelle = prev[archive.repoId] ?? [];
+      if (actuelle.some((m) => m.id === archive.message.id)) return prev;
+      const copie = [...actuelle];
+      const pos = Math.min(Math.max(archive.index, 0), copie.length);
+      copie.splice(pos, 0, archive.message);
+      const suivant = { ...prev, [archive.repoId]: copie };
+      sauvegarderHistoriquesLocal(suivant);
       return suivant;
     });
+
+    if (archive.repoId === repoId) {
+      if (archive.etaitSelectionne) {
+        setTraitementSelectionneId(archive.message.id);
+      }
+      if (obtenirStatutTraitement(archive.message) === "reussi") {
+        setReponse(archive.message.reponse);
+        setSources(archive.message.sources ?? []);
+        setOutilUtilise(archive.message.outil ?? null);
+      }
+    }
+
+    const titre = archive.message.titre ?? genererTitreTraitement(archive.message.question);
+    afficherNotification("succes", `Analyse « ${titre} » restaurée.`);
+  };
+
+  // Supprime un traitement individuel avec possibilité d'annuler pendant quelques secondes
+  const handleSupprimerMessage = (messageId: string) => {
+    const actuelle = historiques[repoId] ?? [];
+    const index = actuelle.findIndex((m) => m.id === messageId);
+    if (index === -1) return;
+
+    const cible = actuelle[index];
+    const filtree = actuelle.filter((m) => m.id !== messageId);
+    const suivant = { ...historiques, [repoId]: filtree };
+    const sauvegarde = sauvegarderHistoriquesLocal(suivant);
+    if (!sauvegarde.ok) {
+      afficherNotification(
+        "erreur",
+        `Impossible de supprimer ce traitement : ${sauvegarde.message ?? "erreur de stockage."}`
+      );
+      return;
+    }
+
+    dernierSupprimeRef.current = {
+      repoId,
+      message: cible,
+      index,
+      etaitSelectionne: traitementSelectionneId === messageId,
+    };
+
+    setHistoriques(suivant);
+
+    if (traitementSelectionneId === messageId) {
+      setTraitementSelectionneId(null);
+    }
+
+    const dernierReussi = [...filtree]
+      .reverse()
+      .find((m) => obtenirStatutTraitement(m) === "reussi");
+    if (dernierReussi) {
+      setReponse(dernierReussi.reponse);
+      setSources(dernierReussi.sources ?? []);
+      setOutilUtilise(dernierReussi.outil ?? null);
+    } else {
+      setReponse(null);
+      setSources([]);
+      setOutilUtilise(null);
+    }
+
+    const titre = cible.titre ?? genererTitreTraitement(cible.question);
+    afficherNotification("info", `Analyse « ${titre} » supprimée.`, {
+      actionLabel: "Annuler",
+      onAction: restaurerDernierTraitement,
+      durationMs: DUREE_ANNULATION_MS,
+    });
+  };
+
+  // Ouvre la modale <dialog> pour supprimer un dépôt et son historique
+  const demanderSupprimerDepot = (
+    depot: DepotInfo,
+    event: ReactMouseEvent<HTMLButtonElement>
+  ) => {
+    triggerSuppressionRef.current = event.currentTarget;
+    setModalSuppression({
+      type: "supprimer_depot",
+      depot,
+      nbTraitements: (historiques[depot.repo_id] ?? []).length,
+    });
+  };
+
+  // Supprime un dépôt de localStorage après confirmation
+  const executerSupprimerDepot = (depot: DepotInfo, nbTraitements: number) => {
+    const restants = depots.filter((d) => d.repo_id !== depot.repo_id);
+    const nouveauxDepots = restants.length > 0 ? restants : [DEPOT_PAR_DEFAUT];
+    const nouveauxHistoriques = { ...historiques };
+    delete nouveauxHistoriques[depot.repo_id];
+
+    try {
+      localStorage.setItem(STORAGE_DEPOTS, JSON.stringify(nouveauxDepots));
+      localStorage.setItem(STORAGE_HISTORIQUES, JSON.stringify(nouveauxHistoriques));
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "erreur inconnue.";
+      afficherNotification("erreur", `Échec de la suppression du dépôt : ${detail}`);
+      return;
+    }
+
+    setDepots(nouveauxDepots);
+    setHistoriques(nouveauxHistoriques);
+    dernierSupprimeRef.current = null;
 
     // Tentative de suppression backend (ignorée silencieusement si route absente)
     void fetch(`${API_URL}/repo/${depot.repo_id}`, { method: "DELETE" }).catch(() => {});
@@ -1141,25 +1669,46 @@ export default function Home() {
     if (depot.repo_id === repoId) {
       handleSelectionnerDepot(nouveauxDepots[0]);
     }
+
+    afficherNotification(
+      "succes",
+      `Dépôt « ${depot.nom} » supprimé (${formaterNbTraitements(nbTraitements)}).`
+    );
   };
 
-  // Réinitialise complètement localStorage (dépôts + historiques) avec confirmation
-  const handleToutEffacer = () => {
-    const confirme = window.confirm(
-      "Effacer tous les dépôts enregistrés et tous les historiques de conversation ?"
+  // Ouvre la modale <dialog> pour réinitialiser tout l'historique et tous les dépôts
+  const demanderToutEffacer = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    triggerSuppressionRef.current = event.currentTarget;
+    const totalTraitements = Object.values(historiques).reduce(
+      (acc, liste) => acc + (Array.isArray(liste) ? liste.length : 0),
+      0
     );
-    if (!confirme) return;
+    setModalSuppression({
+      type: "tout_effacer",
+      nbDepots: depots.length,
+      nbTraitements: totalTraitements,
+    });
+  };
 
+  // Réinitialise complètement localStorage (dépôts + historiques) après confirmation
+  const executerToutEffacer = (nbTraitements: number) => {
     try {
       localStorage.removeItem(STORAGE_DEPOTS);
       localStorage.removeItem(STORAGE_HISTORIQUES);
-    } catch {
-      // Ignore
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "erreur inconnue.";
+      afficherNotification(
+        "erreur",
+        `Échec de la suppression de l'historique : ${detail}`
+      );
+      return;
     }
 
+    dernierSupprimeRef.current = null;
     setDepots([DEPOT_PAR_DEFAUT]);
     setHistoriques({});
     setRepoId("test1");
+    setTraitementSelectionneId(null);
     setReponse(null);
     setSources([]);
     setOutilUtilise(null);
@@ -1168,13 +1717,34 @@ export default function Home() {
     setTreeData(null);
     setSourceActive(null);
     setFiltreDepots("");
+    setFiltreHistorique("");
     setErreur(null);
     setErreurUpload(null);
     setQuestion("");
     void chargerArborescenceSilencieuse("test1");
+
+    afficherNotification(
+      "succes",
+      `Historique complet supprimé (${formaterNbTraitements(nbTraitements)}).`
+    );
   };
 
-  // Envoie la question à l'agent via POST /chat et l'ajoute à l'historique du dépôt actif
+  // Exécute l'action confirmée depuis la modale <dialog>
+  const handleConfirmerModalSuppression = () => {
+    if (!modalSuppression) return;
+    const action = modalSuppression;
+    setModalSuppression(null);
+
+    if (action.type === "vider_historique") {
+      executerViderHistoriqueDepot(action.repoId, action.nbTraitements);
+    } else if (action.type === "tout_effacer") {
+      executerToutEffacer(action.nbTraitements);
+    } else if (action.type === "supprimer_depot") {
+      executerSupprimerDepot(action.depot, action.nbTraitements);
+    }
+  };
+
+  // Envoie la question à l'agent via POST /chat et suit son statut (en_cours -> reussi / echoue)
   const handleAnalyser = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
 
@@ -1184,17 +1754,37 @@ export default function Home() {
       return;
     }
 
+    const repoCible = repoId;
+    const messageId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const traitementEnCours: MessageConversation = {
+      id: messageId,
+      titre: genererTitreTraitement(questionNettoyee),
+      question: questionNettoyee,
+      reponse: "",
+      sources: [],
+      outil: null,
+      date: new Date().toISOString(),
+      statut: "en_cours",
+    };
+
+    setTraitementSelectionneId(null);
     setChargement(true);
     setEtapeAnalyse(0);
     setErreur(null);
     setCopieEffectuee(false);
+    setQuestion("");
+
+    setHistoriques((prev) => ({
+      ...prev,
+      [repoCible]: [...(prev[repoCible] ?? []), traitementEnCours],
+    }));
 
     try {
       const res = await fetch(`${API_URL}/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          repo_id: repoId,
+          repo_id: repoCible,
           question: questionNettoyee,
         }),
       });
@@ -1219,20 +1809,21 @@ export default function Home() {
       setReponse(data.reponse);
       setSources(nouvellesSources);
       setOutilUtilise(outil);
-      setQuestion("");
-
-      const nouveauMessage: MessageConversation = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        question: questionNettoyee,
-        reponse: data.reponse,
-        sources: nouvellesSources,
-        outil,
-        date: new Date().toISOString(),
-      };
 
       setHistoriques((prev) => ({
         ...prev,
-        [repoId]: [...(prev[repoId] ?? []), nouveauMessage],
+        [repoCible]: (prev[repoCible] ?? []).map((m) =>
+          m.id === messageId
+            ? {
+                ...m,
+                reponse: data.reponse,
+                sources: nouvellesSources,
+                outil,
+                statut: "reussi" as StatutTraitement,
+                erreur: undefined,
+              }
+            : m
+        ),
       }));
 
       setTimeout(() => {
@@ -1244,6 +1835,18 @@ export default function Home() {
           ? err.message
           : "Impossible de contacter l'API GENIUS AI.";
       setErreur(message);
+      setHistoriques((prev) => ({
+        ...prev,
+        [repoCible]: (prev[repoCible] ?? []).map((m) =>
+          m.id === messageId
+            ? {
+                ...m,
+                statut: "echoue" as StatutTraitement,
+                erreur: message,
+              }
+            : m
+        ),
+      }));
     } finally {
       setChargement(false);
     }
@@ -1418,194 +2021,483 @@ export default function Home() {
   });
   const conversationActive = historiques[repoId] ?? [];
   const nbQuestionsDepot = conversationActive.length;
+  const traitementSelectionne = traitementSelectionneId
+    ? conversationActive.find((m) => m.id === traitementSelectionneId) ?? null
+    : null;
+  const statutSel: StatutTraitement = traitementSelectionne
+    ? obtenirStatutTraitement(traitementSelectionne)
+    : "reussi";
+  const styleStatutSel = STYLES_STATUTS[statutSel];
+  const styleOutilSel =
+    (traitementSelectionne?.outil && STYLES_OUTILS[traitementSelectionne.outil]) ||
+    STYLES_OUTILS.chercher_code;
+  const titreSel = traitementSelectionne
+    ? traitementSelectionne.titre ?? genererTitreTraitement(traitementSelectionne.question)
+    : "";
+  const sourcesSel = traitementSelectionne?.sources ?? [];
+  const estCopieSel = Boolean(
+    traitementSelectionne && idCopieActif === traitementSelectionne.id
+  );
+  const conversationReussie = conversationActive.filter(
+    (m) => obtenirStatutTraitement(m) === "reussi"
+  );
   const messagesPrecedents =
-    conversationActive.length > 1 ? conversationActive.slice(0, -1) : [];
+    conversationReussie.length > 1 ? conversationReussie.slice(0, -1) : [];
   const dernierMessage =
-    conversationActive.length > 0
-      ? conversationActive[conversationActive.length - 1]
+    conversationReussie.length > 0
+      ? conversationReussie[conversationReussie.length - 1]
       : null;
+
+  // Filtrage insensible aux accents et regroupement par date du volet d'historique
+  const traitementsFiltres = conversationActive.filter((item) => {
+    const q = normaliserTexte(filtreHistorique.trim());
+    if (!q) return true;
+    const titre = item.titre ?? genererTitreTraitement(item.question);
+    const haystack = normaliserTexte(
+      `${titre} ${item.question} ${item.outil ?? ""} ${item.reponse ?? ""} ${item.erreur ?? ""}`
+    );
+    return haystack.includes(q);
+  });
+  const groupesHistorique = regrouperTraitementsParDate(traitementsFiltres);
+
   const fichiersArbreFiltres = (treeData?.files ?? []).filter((chemin) => {
     const q = filtreArbre.trim().toLowerCase();
     if (!q) return true;
     return chemin.toLowerCase().includes(q);
   });
 
-  // Contenu réutilisable de la sidebar « Historique des dépôts »
-  const renderContenuSidebar = () => (
+  // Configuration de la modale de confirmation <dialog> selon l'action demandée
+  const configModalSuppression = (() => {
+    if (!modalSuppression) {
+      return {
+        titre: "Supprimer l’historique ?",
+        description: "",
+        detailIrreversible: "Cette action est irréversible.",
+      };
+    }
+
+    if (modalSuppression.type === "vider_historique") {
+      return {
+        titre: "Supprimer l’historique ?",
+        description: `Vous êtes sur le point de supprimer ${formaterNbTraitements(
+          modalSuppression.nbTraitements
+        )} pour le dépôt « ${modalSuppression.repoNom} ».`,
+        detailIrreversible: "Cette action est irréversible.",
+      };
+    }
+
+    if (modalSuppression.type === "tout_effacer") {
+      return {
+        titre: "Supprimer l’historique ?",
+        description: `Vous êtes sur le point de supprimer ${formaterNbTraitements(
+          modalSuppression.nbTraitements
+        )} répartis sur ${modalSuppression.nbDepots} dépôt${
+          modalSuppression.nbDepots > 1 ? "s" : ""
+        }.`,
+        detailIrreversible: "Cette action est irréversible.",
+      };
+    }
+
+    return {
+      titre: "Supprimer ce dépôt ?",
+      description: `Le dépôt « ${modalSuppression.depot.nom} » et ${formaterNbTraitements(
+        modalSuppression.nbTraitements
+      )} associés seront supprimés.`,
+      detailIrreversible: "Cette action est irréversible.",
+    };
+  })();
+
+  // Contenu réutilisable du volet latéral (onglets « Historique » et « Dépôts »)
+  const renderContenuSidebar = (estMobile = false) => (
     <div className="flex h-full flex-col">
-      <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 px-4 py-4">
-        <div className="flex items-center gap-2">
-          <IconeDossier className="h-4 w-4 text-cyan-400" />
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-            Historique des dépôts
+      <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 px-4 py-3.5">
+        <div className="flex items-center gap-2 min-w-0">
+          {ongletSidebar === "historique" ? (
+            <IconeHistorique className="h-4 w-4 shrink-0 text-cyan-400" />
+          ) : (
+            <IconeDossier className="h-4 w-4 shrink-0 text-cyan-400" />
+          )}
+          <h2 className="truncate text-xs font-semibold uppercase tracking-wider text-slate-200">
+            {ongletSidebar === "historique" ? "Historique" : "Dépôts"}
           </h2>
         </div>
-        <button
-          type="button"
-          onClick={() => setSidebarOuverteMobile(false)}
-          className="rounded-lg border border-slate-700/70 px-2 py-1 text-xs text-slate-400 transition hover:bg-slate-800 hover:text-white lg:hidden"
-        >
-          Fermer
-        </button>
-      </div>
 
-      <div className="space-y-2.5 p-3">
-        <button
-          type="button"
-          onClick={() => {
-            setSidebarOuverteMobile(false);
-            inputZipRef.current?.click();
-          }}
-          className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-blue-500 to-cyan-500 px-3.5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-blue-500/20 transition hover:from-blue-400 hover:to-cyan-400"
-        >
-          <IconePlus className="h-4 w-4" />
-          <span>Nouveau projet</span>
-        </button>
-
-        <input
-          type="text"
-          value={filtreDepots}
-          onChange={(e) => setFiltreDepots(e.target.value)}
-          placeholder="Rechercher un dépôt..."
-          className="w-full rounded-xl border border-slate-700/70 bg-slate-900/70 px-3 py-2 text-xs text-slate-100 placeholder-slate-400 outline-none transition focus:border-cyan-400/70 focus:ring-1 focus:ring-cyan-500/30"
-        />
-      </div>
-
-      <div className="flex-1 space-y-2 overflow-y-auto px-3 pb-3">
-        {depotsFiltres.length === 0 ? (
-          <p className="px-2 py-4 text-center text-xs text-slate-500">
-            Aucun dépôt ne correspond à la recherche.
-          </p>
+        {estMobile ? (
+          <button
+            type="button"
+            onClick={() => setSidebarOuverteMobile(false)}
+            aria-label="Fermer le volet d'historique"
+            className="rounded-lg border border-slate-700/70 px-2.5 py-1 text-xs text-slate-300 transition hover:bg-slate-800 hover:text-white focus:outline-none focus:ring-2 focus:ring-cyan-400/60"
+          >
+            Fermer
+          </button>
         ) : (
-          depotsFiltres.map((depot) => {
-            const estActif = depot.repo_id === repoId;
-            const nbQ = (historiques[depot.repo_id] ?? []).length;
-            const enEdition = depotEnRenommage === depot.repo_id;
-
-            return (
-              <div
-                key={depot.repo_id}
-                className={`rounded-xl border p-3 transition duration-200 ${
-                  estActif
-                    ? "border-cyan-400/60 bg-cyan-500/15 shadow-md shadow-cyan-500/10"
-                    : "border-slate-800 bg-slate-900/50 hover:border-slate-700 hover:bg-slate-800/70"
-                }`}
-              >
-                {enEdition ? (
-                  <div className="space-y-2">
-                    <input
-                      type="text"
-                      value={nouveauNomDepot}
-                      onChange={(e) => setNouveauNomDepot(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") handleValiderRenommage(depot.repo_id);
-                        if (e.key === "Escape") setDepotEnRenommage(null);
-                      }}
-                      autoFocus
-                      className="w-full rounded-lg border border-cyan-400/60 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 outline-none"
-                    />
-                    <div className="flex justify-end gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setDepotEnRenommage(null)}
-                        className="rounded-md border border-slate-700 px-2 py-1 text-[10px] text-slate-300 hover:bg-slate-800"
-                      >
-                        Annuler
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleValiderRenommage(depot.repo_id)}
-                        className="rounded-md bg-cyan-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-cyan-500"
-                      >
-                        Enregistrer
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => handleSelectionnerDepot(depot)}
-                      className="w-full text-left"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <p
-                          className={`truncate text-xs font-semibold ${
-                            estActif ? "text-cyan-200" : "text-slate-200"
-                          }`}
-                        >
-                          {depot.nom}
-                        </p>
-                        {estActif && (
-                          <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.8)]" />
-                        )}
-                      </div>
-                      <p className="mt-0.5 truncate font-mono text-[11px] text-slate-400">
-                        {depot.repo_id}
-                      </p>
-                      <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-400">
-                        <span>
-                          {depot.nb_fichiers} fichier{depot.nb_fichiers > 1 ? "s" : ""}
-                        </span>
-                        {depot.date && (
-                          <>
-                            <span className="text-slate-600">·</span>
-                            <span>{formaterDateCourte(depot.date)}</span>
-                          </>
-                        )}
-                        <span className="text-slate-600">·</span>
-                        <span className={nbQ > 0 ? "text-cyan-300/90" : "text-slate-500"}>
-                          {nbQ} q.
-                        </span>
-                      </div>
-                    </button>
-
-                    <div className="mt-2.5 flex items-center justify-end gap-1 border-t border-slate-800/80 pt-2">
-                      <button
-                        type="button"
-                        onClick={() => handleDemarrerRenommage(depot)}
-                        title="Renommer le dépôt"
-                        className="rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-cyan-300"
-                      >
-                        <IconeCrayon className="h-3.5 w-3.5" />
-                      </button>
-                      {nbQ > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => handleViderHistoriqueDepot(depot.repo_id)}
-                          title="Vider l'historique"
-                          className="rounded-md px-1.5 py-0.5 text-[10px] text-slate-400 transition hover:bg-slate-800 hover:text-amber-300"
-                        >
-                          Vider
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => handleSupprimerDepot(depot)}
-                        title="Supprimer le dépôt"
-                        className="rounded-md p-1 text-slate-400 transition hover:bg-red-950/60 hover:text-red-300"
-                      >
-                        <IconeTrash className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </>
-                )}
-              </div>
-            );
-          })
+          <button
+            type="button"
+            onClick={() => setSidebarRepliee(true)}
+            aria-label="Replier le volet d'historique"
+            title="Replier le volet"
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-700/70 p-1.5 text-slate-400 transition hover:border-slate-600 hover:bg-slate-800 hover:text-white focus:outline-none focus:ring-2 focus:ring-cyan-400/60"
+          >
+            <IconePanneau className="h-3.5 w-3.5" />
+          </button>
         )}
       </div>
 
-      <div className="border-t border-slate-800/80 p-3">
+      {/* Onglets Historique / Dépôts */}
+      <div className="grid grid-cols-2 gap-1 border-b border-slate-800/80 bg-slate-950/50 p-2">
         <button
           type="button"
-          onClick={handleToutEffacer}
-          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-900/60 px-3 py-2 text-xs font-medium text-slate-400 transition hover:border-red-500/40 hover:bg-red-950/40 hover:text-red-300"
+          onClick={() => setOngletSidebar("historique")}
+          className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+            ongletSidebar === "historique"
+              ? "bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40"
+              : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
+          }`}
         >
-          <IconeTrash className="h-3.5 w-3.5" />
-          <span>Tout effacer</span>
+          <IconeHistorique className="h-3.5 w-3.5" />
+          <span>Historique</span>
+          <span className="rounded-md bg-slate-900/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+            {nbQuestionsDepot}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setOngletSidebar("depots")}
+          className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+            ongletSidebar === "depots"
+              ? "bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40"
+              : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
+          }`}
+        >
+          <IconeDossier className="h-3.5 w-3.5" />
+          <span>Dépôts</span>
+          <span className="rounded-md bg-slate-900/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+            {depots.length}
+          </span>
         </button>
       </div>
+
+      {ongletSidebar === "historique" ? (
+        <>
+          <div className="space-y-2.5 p-3">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+              <span className="truncate">
+                Dépôt : <strong className="font-mono text-cyan-300">{depotActif.nom}</strong>
+              </span>
+              {traitementSelectionne && (
+                <button
+                  type="button"
+                  onClick={handleRevenirConversation}
+                  className="shrink-0 text-cyan-300 underline-offset-2 hover:underline"
+                >
+                  Tout voir
+                </button>
+              )}
+            </div>
+
+            <div className="relative">
+              <IconeRecherche className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+              <input
+                type="search"
+                value={filtreHistorique}
+                onChange={(e) => setFiltreHistorique(e.target.value)}
+                placeholder="Rechercher une analyse..."
+                aria-label="Rechercher dans l'historique des analyses"
+                className="w-full rounded-xl border border-slate-700/70 bg-slate-900/70 py-2 pl-8 pr-3 text-xs text-slate-100 placeholder-slate-400 outline-none transition focus:border-cyan-400/70 focus:ring-1 focus:ring-cyan-500/30"
+              />
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto px-3 pb-3">
+            {conversationActive.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-slate-700/70 bg-slate-900/40 px-4 py-6 text-center">
+                <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-xl border border-slate-700/70 bg-slate-900 text-slate-400">
+                  <IconeHistorique className="h-5 w-5" />
+                </div>
+                <p className="text-xs font-semibold text-slate-200">
+                  Aucune analyse pour le moment
+                </p>
+                <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
+                  Posez une question sur ce dépôt dans la barre ci-contre. Chaque
+                  analyse (titre, date, statut et résultat) sera enregistrée ici pour
+                  pouvoir être rouverte sans la relancer.
+                </p>
+              </div>
+            ) : groupesHistorique.length === 0 ? (
+              <div className="rounded-xl border border-slate-800 bg-slate-900/40 px-3 py-5 text-center">
+                <p className="text-xs text-slate-400">
+                  Aucun traitement ne correspond à « {filtreHistorique} ».
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setFiltreHistorique("")}
+                  className="mt-2 rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-cyan-300 transition hover:border-cyan-400/50 hover:bg-slate-800"
+                >
+                  Effacer la recherche
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {groupesHistorique.map((groupe) => (
+                  <div key={groupe.cle} className="space-y-2">
+                    <div className="flex items-center justify-between px-1">
+                      <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                        {groupe.label}
+                      </p>
+                      <span className="font-mono text-[10px] text-slate-500">
+                        {groupe.items.length}
+                      </span>
+                    </div>
+
+                    <div className="space-y-2">
+                      {groupe.items.map((item) => {
+                        const statut = obtenirStatutTraitement(item);
+                        const styleStatut = STYLES_STATUTS[statut];
+                        const titre = item.titre ?? genererTitreTraitement(item.question);
+                        const estSelectionne = traitementSelectionneId === item.id;
+
+                        return (
+                          <div
+                            key={item.id}
+                            className={`group rounded-xl border p-2.5 transition ${
+                              estSelectionne
+                                ? "border-cyan-400/70 bg-cyan-500/15 shadow-md shadow-cyan-500/10"
+                                : "border-slate-800 bg-slate-900/55 hover:border-slate-700 hover:bg-slate-800/75"
+                            }`}
+                          >
+                            <div className="flex items-start gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleRouvrirTraitement(item)}
+                                className="min-w-0 flex-1 text-left focus:outline-none focus:ring-2 focus:ring-cyan-400/60 focus:ring-offset-1 focus:ring-offset-slate-900 rounded-md"
+                              >
+                                <p
+                                  className={`line-clamp-2 text-xs font-medium leading-snug ${
+                                    estSelectionne ? "text-cyan-100" : "text-slate-100"
+                                  }`}
+                                >
+                                  {titre}
+                                </p>
+
+                                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${styleStatut.badge}`}
+                                  >
+                                    <span
+                                      aria-hidden="true"
+                                      className={`h-1.5 w-1.5 rounded-full ${styleStatut.dot}`}
+                                    />
+                                    <span>{styleStatut.label}</span>
+                                  </span>
+
+                                  <span className="font-mono text-[10px] text-slate-400">
+                                    {formaterHeure(item.date)}
+                                  </span>
+                                </div>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => handleSupprimerMessage(item.id)}
+                                aria-label={`Supprimer l'analyse ${titre}`}
+                                title="Supprimer ce traitement"
+                                className="shrink-0 rounded-md p-1 text-slate-500 transition hover:bg-red-950/70 hover:text-red-300 focus:outline-none focus:ring-2 focus:ring-red-400/60"
+                              >
+                                <IconeTrash className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="border-t border-slate-800/80 p-3">
+            <button
+              type="button"
+              disabled={conversationActive.length === 0}
+              onClick={(e) => demanderViderHistorique(repoId, e)}
+              className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-900/60 px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-red-500/45 hover:bg-red-950/45 hover:text-red-200 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <IconeTrash className="h-3.5 w-3.5" />
+              <span>Supprimer l&apos;historique</span>
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="space-y-2.5 p-3">
+            <button
+              type="button"
+              onClick={() => {
+                setSidebarOuverteMobile(false);
+                inputZipRef.current?.click();
+              }}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-blue-500 to-cyan-500 px-3.5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-blue-500/20 transition hover:from-blue-400 hover:to-cyan-400"
+            >
+              <IconePlus className="h-4 w-4" />
+              <span>Nouveau projet</span>
+            </button>
+
+            <div className="relative">
+              <IconeRecherche className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+              <input
+                type="search"
+                value={filtreDepots}
+                onChange={(e) => setFiltreDepots(e.target.value)}
+                placeholder="Rechercher un dépôt..."
+                aria-label="Rechercher un dépôt"
+                className="w-full rounded-xl border border-slate-700/70 bg-slate-900/70 py-2 pl-8 pr-3 text-xs text-slate-100 placeholder-slate-400 outline-none transition focus:border-cyan-400/70 focus:ring-1 focus:ring-cyan-500/30"
+              />
+            </div>
+          </div>
+
+          <div className="flex-1 space-y-2 overflow-y-auto px-3 pb-3">
+            {depotsFiltres.length === 0 ? (
+              <p className="px-2 py-4 text-center text-xs text-slate-500">
+                Aucun dépôt ne correspond à la recherche.
+              </p>
+            ) : (
+              depotsFiltres.map((depot) => {
+                const estActif = depot.repo_id === repoId;
+                const nbQ = (historiques[depot.repo_id] ?? []).length;
+                const enEdition = depotEnRenommage === depot.repo_id;
+
+                return (
+                  <div
+                    key={depot.repo_id}
+                    className={`rounded-xl border p-3 transition duration-200 ${
+                      estActif
+                        ? "border-cyan-400/60 bg-cyan-500/15 shadow-md shadow-cyan-500/10"
+                        : "border-slate-800 bg-slate-900/50 hover:border-slate-700 hover:bg-slate-800/70"
+                    }`}
+                  >
+                    {enEdition ? (
+                      <div className="space-y-2">
+                        <input
+                          type="text"
+                          value={nouveauNomDepot}
+                          onChange={(e) => setNouveauNomDepot(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") handleValiderRenommage(depot.repo_id);
+                            if (e.key === "Escape") setDepotEnRenommage(null);
+                          }}
+                          autoFocus
+                          aria-label="Nouveau nom du dépôt"
+                          className="w-full rounded-lg border border-cyan-400/60 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 outline-none"
+                        />
+                        <div className="flex justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setDepotEnRenommage(null)}
+                            className="rounded-md border border-slate-700 px-2 py-1 text-[10px] text-slate-300 hover:bg-slate-800"
+                          >
+                            Annuler
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleValiderRenommage(depot.repo_id)}
+                            className="rounded-md bg-cyan-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-cyan-500"
+                          >
+                            Enregistrer
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectionnerDepot(depot)}
+                          className="w-full text-left"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <p
+                              className={`truncate text-xs font-semibold ${
+                                estActif ? "text-cyan-200" : "text-slate-200"
+                              }`}
+                            >
+                              {depot.nom}
+                            </p>
+                            {estActif && (
+                              <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.8)]" />
+                            )}
+                          </div>
+                          <p className="mt-0.5 truncate font-mono text-[11px] text-slate-400">
+                            {depot.repo_id}
+                          </p>
+                          <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-400">
+                            <span>
+                              {depot.nb_fichiers} fichier{depot.nb_fichiers > 1 ? "s" : ""}
+                            </span>
+                            {depot.date && (
+                              <>
+                                <span className="text-slate-600">·</span>
+                                <span>{formaterDateCourte(depot.date)}</span>
+                              </>
+                            )}
+                            <span className="text-slate-600">·</span>
+                            <span className={nbQ > 0 ? "text-cyan-300/90" : "text-slate-500"}>
+                              {nbQ} q.
+                            </span>
+                          </div>
+                        </button>
+
+                        <div className="mt-2.5 flex items-center justify-end gap-1 border-t border-slate-800/80 pt-2">
+                          <button
+                            type="button"
+                            onClick={() => handleDemarrerRenommage(depot)}
+                            aria-label={`Renommer le dépôt ${depot.nom}`}
+                            title="Renommer le dépôt"
+                            className="rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-cyan-300"
+                          >
+                            <IconeCrayon className="h-3.5 w-3.5" />
+                          </button>
+                          {nbQ > 0 && (
+                            <button
+                              type="button"
+                              onClick={(e) => demanderViderHistorique(depot.repo_id, e)}
+                              aria-label={`Vider l'historique de ${depot.nom}`}
+                              title="Vider l'historique"
+                              className="rounded-md px-1.5 py-0.5 text-[10px] text-slate-400 transition hover:bg-slate-800 hover:text-amber-300"
+                            >
+                              Vider
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => demanderSupprimerDepot(depot, e)}
+                            aria-label={`Supprimer le dépôt ${depot.nom}`}
+                            title="Supprimer le dépôt"
+                            className="rounded-md p-1 text-slate-400 transition hover:bg-red-950/60 hover:text-red-300"
+                          >
+                            <IconeTrash className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div className="border-t border-slate-800/80 p-3">
+            <button
+              type="button"
+              onClick={demanderToutEffacer}
+              className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-900/60 px-3 py-2 text-xs font-medium text-slate-400 transition hover:border-red-500/40 hover:bg-red-950/40 hover:text-red-300"
+            >
+              <IconeTrash className="h-3.5 w-3.5" />
+              <span>Tout effacer</span>
+            </button>
+          </div>
+        </>
+      )}
     </div>
   );
 
@@ -1655,6 +2547,14 @@ export default function Home() {
             opacity: 1;
           }
         }
+        @keyframes geniusShrinkBar {
+          from {
+            transform: scaleX(1);
+          }
+          to {
+            transform: scaleX(0);
+          }
+        }
         .animate-fade-in-up {
           animation: geniusFadeInUp 500ms ease-out both;
         }
@@ -1675,10 +2575,15 @@ export default function Home() {
         className="pointer-events-none fixed inset-x-0 top-0 -z-0 mx-auto h-80 max-w-4xl rounded-full bg-cyan-500/10 blur-3xl"
       />
 
-      {/* Sidebar gauche desktop (fixe) */}
-      <aside className="relative z-20 hidden w-72 shrink-0 border-r border-slate-800/80 bg-slate-950/60 backdrop-blur-xl lg:block">
-        <div className="sticky top-0 h-screen">{renderContenuSidebar()}</div>
-      </aside>
+      {/* Sidebar gauche desktop (repliable) */}
+      {!sidebarRepliee && (
+        <aside
+          aria-label="Volet d'historique et de dépôts"
+          className="relative z-20 hidden w-80 shrink-0 border-r border-slate-800/80 bg-slate-950/60 backdrop-blur-xl lg:block"
+        >
+          <div className="sticky top-0 h-screen">{renderContenuSidebar(false)}</div>
+        </aside>
+      )}
 
       {/* Sidebar gauche mobile (tiroir slide-in) */}
       {sidebarOuverteMobile && (
@@ -1688,23 +2593,36 @@ export default function Home() {
             aria-hidden="true"
             className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm"
           />
-          <aside className="animate-slide-in-left relative z-10 h-full w-72 max-w-[85vw] border-r border-slate-700/60 bg-slate-950/95 shadow-2xl backdrop-blur-xl">
-            {renderContenuSidebar()}
+          <aside
+            role="dialog"
+            aria-modal="true"
+            aria-label="Volet d'historique et de dépôts"
+            className="animate-slide-in-left relative z-10 h-full w-80 max-w-[88vw] border-r border-slate-700/60 bg-slate-950/95 shadow-2xl backdrop-blur-xl"
+          >
+            {renderContenuSidebar(true)}
           </aside>
         </div>
       )}
 
       {/* Contenu principal (header et logo GENIUS AI centrés intacts) */}
       <div className="relative z-10 mx-auto flex min-w-0 w-full max-w-5xl flex-1 flex-col px-4 py-10 sm:px-6 lg:py-14">
-        {/* Bouton discret d'ouverture de la sidebar sur mobile uniquement */}
-        <div className="mb-4 flex justify-start lg:hidden">
+        {/* Bouton d'ouverture du volet (toujours visible sur mobile, et sur desktop quand replié) */}
+        <div className={`mb-4 flex justify-start ${sidebarRepliee ? "" : "lg:hidden"}`}>
           <button
             type="button"
-            onClick={() => setSidebarOuverteMobile(true)}
-            className="inline-flex items-center gap-2 rounded-xl border border-slate-700/70 bg-slate-900/70 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-400/60 hover:text-cyan-200"
+            onClick={() => {
+              if (window.matchMedia("(min-width: 1024px)").matches) {
+                setSidebarRepliee(false);
+              } else {
+                setSidebarOuverteMobile(true);
+              }
+            }}
+            aria-label="Ouvrir le volet d'historique"
+            className="inline-flex items-center gap-2 rounded-xl border border-slate-700/70 bg-slate-900/70 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-400/60 hover:text-cyan-200 focus:outline-none focus:ring-2 focus:ring-cyan-400/60"
           >
-            <IconeMenu className="h-4 w-4 text-cyan-400" />
-            <span>Dépôts ({depots.length})</span>
+            <IconeMenu className="h-4 w-4 text-cyan-400 lg:hidden" />
+            <IconePanneau className="hidden h-4 w-4 text-cyan-400 lg:block" />
+            <span>Historique ({nbQuestionsDepot})</span>
           </button>
         </div>
 
@@ -2005,8 +2923,204 @@ export default function Home() {
           </div>
         )}
 
+        {/* Vue dédiée lorsqu'un résultat est rouvert depuis le volet d'historique */}
+        {traitementSelectionne && (
+          <section className="animate-fade-in-up mt-6 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan-500/35 bg-cyan-950/30 px-4 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-cyan-100">
+                  <IconeHistorique className="h-3.5 w-3.5 text-cyan-400" />
+                  <span>
+                    Résultat rouvert ·{" "}
+                    <span className="font-mono text-cyan-300">
+                      {formaterDateComplete(traitementSelectionne.date)}
+                    </span>
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${styleStatutSel.badge}`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`h-1.5 w-1.5 rounded-full ${styleStatutSel.dot}`}
+                    />
+                    <span>{styleStatutSel.label}</span>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleRevenirConversation}
+                  className="rounded-lg border border-slate-700/80 bg-slate-900/70 px-3 py-1 font-medium text-slate-200 transition hover:border-cyan-400/60 hover:text-cyan-200"
+                >
+                  Voir toute la conversation
+                </button>
+              </div>
+
+              <div className="flex items-start justify-between gap-2 rounded-xl border border-slate-700/60 bg-slate-900/75 px-4 py-3 text-sm text-slate-100">
+                <div className="min-w-0">
+                  <span className="mr-2 font-mono text-[11px] font-semibold uppercase text-cyan-400">
+                    Question
+                  </span>
+                  <span>{traitementSelectionne.question}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleSupprimerMessage(traitementSelectionne.id)}
+                  aria-label={`Supprimer l'analyse ${titreSel}`}
+                  title="Supprimer ce traitement"
+                  className="shrink-0 rounded-md p-1 text-slate-500 transition hover:bg-red-950/60 hover:text-red-300"
+                >
+                  <IconeTrash className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {statutSel === "echoue" ? (
+                <div
+                  role="alert"
+                  className="space-y-3 rounded-2xl border border-red-500/45 bg-red-950/40 p-5 text-sm text-red-100 shadow-xl"
+                >
+                  <div className="flex items-center gap-2 text-red-300">
+                    <IconeErreurRond className="h-5 w-5 shrink-0" />
+                    <h2 className="font-bold">Analyse échouée</h2>
+                  </div>
+                  <p className="text-red-200">
+                    {traitementSelectionne.erreur ??
+                      "Une erreur est survenue lors de ce traitement."}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuestion(traitementSelectionne.question);
+                      setTraitementSelectionneId(null);
+                    }}
+                    className="rounded-xl border border-red-400/50 bg-red-500/15 px-3.5 py-2 text-xs font-medium text-red-100 transition hover:bg-red-500/25"
+                  >
+                    Réutiliser la question
+                  </button>
+                </div>
+              ) : statutSel === "en_cours" ? (
+                <div className="rounded-2xl border border-cyan-500/40 bg-slate-900/70 p-5 text-sm text-cyan-200 shadow-xl">
+                  <div className="flex items-center gap-3">
+                    <span className="h-4 w-4 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
+                    <span>Ce traitement est toujours en cours d&apos;exécution...</span>
+                  </div>
+                </div>
+              ) : (
+                <article
+                  className={`rounded-2xl border p-6 shadow-2xl backdrop-blur-xl sm:p-7 ${styleOutilSel.carte}`}
+                >
+                  <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-slate-700/50 pb-4">
+                    <div className="flex items-center gap-3">
+                      <div
+                        className={`flex h-9 w-9 items-center justify-center rounded-xl border ${styleOutilSel.iconeBox}`}
+                      >
+                        {traitementSelectionne.outil === "analyser_erreur" ? (
+                          <IconeAlerte className="h-5 w-5" />
+                        ) : (
+                          <IconeGenius className="h-5 w-5" />
+                        )}
+                      </div>
+                      <div>
+                        <h2 className={`text-[18px] font-bold ${styleOutilSel.titreCouleur}`}>
+                          {styleOutilSel.titre}
+                        </h2>
+                        {traitementSelectionne.outil && (
+                          <span className="font-mono text-[11px] text-slate-400">
+                            Outil : {traitementSelectionne.outil}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopierReponse(
+                            traitementSelectionne.reponse,
+                            traitementSelectionne.id
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-slate-500 hover:bg-slate-800 hover:text-white"
+                      >
+                        {estCopieSel ? (
+                          <>
+                            <IconeCheck className="h-3.5 w-3.5 text-emerald-400" />
+                            <span className="text-emerald-300">Copié !</span>
+                          </>
+                        ) : (
+                          <>
+                            <IconeCopier className="h-3.5 w-3.5 text-slate-400" />
+                            <span>Copier la réponse</span>
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleExporterReponse(traitementSelectionne)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-cyan-400/60 hover:bg-slate-800 hover:text-cyan-200"
+                      >
+                        <IconeTelecharger className="h-3.5 w-3.5 text-cyan-400" />
+                        <span>Exporter la réponse</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <ReponseFormatee
+                    texte={traitementSelectionne.reponse}
+                    etapeBadgeClass={styleOutilSel.etapeBadge}
+                  />
+
+                  {sourcesSel.length > 0 && (
+                    <div className="mt-7 border-t border-slate-700/50 pt-5">
+                      <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">
+                        Sources
+                      </h3>
+                      <div className="flex flex-wrap gap-2.5">
+                        {sourcesSel.map((source, index) => {
+                          const label = `${source.file}:${source.start_line}-${source.end_line}`;
+                          const estActive =
+                            sourceActive?.file === source.file &&
+                            sourceActive?.start_line === source.start_line &&
+                            sourceActive?.end_line === source.end_line;
+
+                          return (
+                            <button
+                              key={`${traitementSelectionne.id}-${label}-${index}`}
+                              type="button"
+                              onClick={() =>
+                                handleOuvrirSource({
+                                  ...source,
+                                  outil: traitementSelectionne.outil ?? undefined,
+                                  erreur: traitementSelectionne.outil === "analyser_erreur",
+                                })
+                              }
+                              className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 font-mono text-xs transition duration-200 hover:scale-105 hover:border-cyan-400 ${
+                                estActive
+                                  ? "border-cyan-400 bg-blue-500/25 text-cyan-200 shadow-lg shadow-blue-500/20"
+                                  : "border-slate-700/70 bg-slate-950/60 text-slate-200 hover:bg-slate-800/80"
+                              }`}
+                            >
+                              <IconeFichier className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                              <span>{source.file}</span>
+                              <span className="rounded-md border border-slate-700/70 bg-slate-900/80 px-1.5 py-0.5 text-[11px] text-cyan-300">
+                                L.{source.start_line}
+                                {source.end_line !== source.start_line
+                                  ? `-${source.end_line}`
+                                  : ""}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </article>
+              )}
+            </section>
+        )}
+
         {/* Historique des échanges précédents du dépôt actif */}
-        {messagesPrecedents.length > 0 && (
+        {!traitementSelectionne && messagesPrecedents.length > 0 && (
           <section className="mt-6 space-y-4">
             <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
               Échanges précédents ({messagesPrecedents.length})
@@ -2122,7 +3236,7 @@ export default function Home() {
         )}
 
         {/* 3. Zone de réponse */}
-        {reponse !== null && (
+        {!traitementSelectionne && reponse !== null && (
           <section className="animate-fade-in-up mt-6 space-y-3">
             {dernierMessage?.question && (
               <div className="flex items-start justify-between gap-2 rounded-xl border border-slate-700/60 bg-slate-900/75 px-4 py-3 text-sm text-slate-100">
@@ -2296,11 +3410,11 @@ export default function Home() {
               </button>
               <button
                 type="button"
-                onClick={() => handleViderHistoriqueDepot(repoId)}
+                onClick={(e) => demanderViderHistorique(repoId, e)}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-900/70 px-3 py-1.5 font-medium text-slate-300 transition hover:border-red-400/50 hover:bg-red-950/40 hover:text-red-200"
               >
                 <IconeTrash className="h-3.5 w-3.5" />
-                <span>Nouvelle conversation</span>
+                <span>Supprimer l&apos;historique</span>
               </button>
             </div>
           </div>
@@ -2529,6 +3643,24 @@ export default function Home() {
           </aside>
         </div>
       )}
+      {/* Modale native <dialog> de confirmation de suppression */}
+      <ConfirmDeleteDialog
+        open={modalSuppression !== null}
+        titre={configModalSuppression.titre}
+        description={configModalSuppression.description}
+        detailIrreversible={configModalSuppression.detailIrreversible}
+        libelleAnnuler="Annuler"
+        libelleConfirmer="Supprimer"
+        onConfirm={handleConfirmerModalSuppression}
+        onCancel={() => setModalSuppression(null)}
+        returnFocusRef={triggerSuppressionRef}
+      />
+
+      {/* Notification accessible (confirmation, erreur ou « Annuler » après suppression) */}
+      <ToastNotification
+        notification={notification}
+        onDismiss={fermerNotification}
+      />
     </div>
   );
 }
