@@ -447,6 +447,13 @@ def delete_repo(
     return {"deleted": True, "repo_id": repo_id, "project": deleted}
 
 
+def _slugify(nom: str) -> str:
+    """Convertit un nom de fichier en identifiant lisible (minuscules, alphanumérique + _, max 40 car.)."""
+    slug = re.sub(r"[^a-z0-9]+", "_", nom.lower()).strip("_")
+    slug = slug[:40].strip("_")
+    return slug or "projet"
+
+
 @app.post("/repo/upload")
 async def upload_repo(
     file: UploadFile = File(...),
@@ -467,10 +474,13 @@ async def upload_repo(
             detail="Le fichier envoyé n'est pas une archive ZIP valide.",
         )
 
-    repo_id = f"repo_{int(time.time())}"
+    nom_base = Path(file.filename or "projet.zip").stem
+    repo_id = _slugify(nom_base)
+    if (Path("indexes") / repo_id).exists():
+        repo_id = f"{repo_id}_{int(time.time())}"
     dossier_extraction = Path(f"demo-repo-{repo_id}").resolve()
     if dossier_extraction.exists():
-        repo_id = f"repo_{int(time.time() * 1000)}"
+        repo_id = f"{repo_id}_{int(time.time() * 1000)}"
         dossier_extraction = Path(f"demo-repo-{repo_id}").resolve()
 
     nom_zip = (file.filename or f"{repo_id}.zip").strip()
