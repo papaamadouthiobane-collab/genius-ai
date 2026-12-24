@@ -3,15 +3,21 @@
 import { KeyboardEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DepotInfo,
+  DockerStatusInfo,
   FrameworkDetecte,
+  InspectTestsResponse,
   MessageConversation,
   OngletId,
   PersistedAnalysis,
   PersistedJob,
+  PlanTestsProjetResponse,
   ProblemeCodeItem,
+  ProjectInspectionInfo,
   ResultatImpactParse,
   ResultatTestsParse,
   Source,
+  TestGenerationProposal,
+  TestRunRecord,
   TreeResponse,
   calculerLangages,
   detecterFrameworksDansManifestes,
@@ -94,6 +100,27 @@ export function ProjectResultsTabs({
   // États locaux pour l'exécution en cours + erreurs par type d'analyse
   const [jobsEnCours, setJobsEnCours] = useState<Partial<Record<AnalysisKind, string>>>({});
   const [erreursParType, setErreursParType] = useState<Partial<Record<AnalysisKind, string>>>({});
+  const [testsProjetParDepot, setTestsProjetParDepot] = useState<
+    Record<string, PlanTestsProjetResponse>
+  >({});
+  const [chargementTestsProjet, setChargementTestsProjet] = useState(false);
+  const [erreurTestsProjet, setErreurTestsProjet] = useState<string | null>(null);
+  // États pour l'inspection, l'exécution réelle et la génération encadrée de tests
+  const [inspection, setInspection] = useState<ProjectInspectionInfo | null>(null);
+  const [dockerStatus, setDockerStatus] = useState<DockerStatusInfo | null>(null);
+  const [localRunnerEnabled, setLocalRunnerEnabled] = useState(false);
+  const [chargementInspect, setChargementInspect] = useState(false);
+  const [erreurInspect, setErreurInspect] = useState<string | null>(null);
+  const [testRuns, setTestRuns] = useState<TestRunRecord[]>([]);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [runningTests, setRunningTests] = useState(false);
+  const [runProgressStep, setRunProgressStep] = useState<string | null>(null);
+  const [erreurRun, setErreurRun] = useState<string | null>(null);
+  const [proposal, setProposal] = useState<TestGenerationProposal | null>(null);
+  const [chargementProposal, setChargementProposal] = useState(false);
+  const [enregistrementTests, setEnregistrementTests] = useState(false);
+  const [savedGeneratedFiles, setSavedGeneratedFiles] = useState<string[]>([]);
+  const [erreurGeneration, setErreurGeneration] = useState<string | null>(null);
   const pollingTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   // Derive automatiquement le dernier résultat persisté pour chaque onglet
@@ -255,6 +282,299 @@ export function ProjectResultsTabs({
       });
     }
   }, [activeJobs, suivreJobAnalyse]);
+
+  // Inspection réelle + historique des sessions de tests pour le dépôt actif
+  const chargerInspectionEtRuns = useCallback(async () => {
+    const repoActif = depot.repo_id;
+    if (!repoActif) return;
+
+    setChargementInspect(true);
+    setErreurInspect(null);
+    try {
+      const [insRes, runsRes] = await Promise.all([
+        fetch(`${apiUrl}/repo/${encodeURIComponent(repoActif)}/tests/inspect`),
+        fetch(`${apiUrl}/repo/${encodeURIComponent(repoActif)}/tests/runs`),
+      ]);
+      if (insRes.ok) {
+        const insData = (await insRes.json()) as InspectTestsResponse;
+        setInspection(insData.inspection);
+        setDockerStatus(insData.docker);
+        setLocalRunnerEnabled(Boolean(insData.local_runner_enabled));
+      } else {
+        setErreurInspect(`Impossible d'inspecter le projet (HTTP ${insRes.status}).`);
+      }
+      if (runsRes.ok) {
+        const runsData = (await runsRes.json()) as { runs?: TestRunRecord[] };
+        const list = Array.isArray(runsData.runs) ? runsData.runs : [];
+        setTestRuns(list);
+        setSelectedRunId((prev) => prev ?? list[0]?.id ?? null);
+      }
+    } catch {
+      setErreurInspect("Impossible de contacter l'API pour inspecter les tests du projet.");
+    } finally {
+      setChargementInspect(false);
+    }
+  }, [apiUrl, depot.repo_id]);
+
+  useEffect(() => {
+    if (ongletActif === "tests") {
+      void chargerInspectionEtRuns();
+    }
+  }, [ongletActif, chargerInspectionEtRuns]);
+
+  const suivreJobTestRun = useCallback(
+    (jobId: string, runId?: string | null) => {
+      if (pollingTimersRef.current.has(jobId)) return;
+
+      const tick = async () => {
+        try {
+          const res = await fetch(`${apiUrl}/jobs/${jobId}`);
+          if (!res.ok) {
+            throw new Error(`Impossible de suivre l'exécution (${res.status}).`);
+          }
+          const data = (await res.json()) as { job: PersistedJob };
+          const job = data.job;
+          setRunProgressStep(job.progress_step ?? "Exécution des tests en cours…");
+
+          if (job.status === "pending" || job.status === "running") {
+            const timer = setTimeout(() => {
+              void tick();
+            }, 900);
+            pollingTimersRef.current.set(jobId, timer);
+            return;
+          }
+
+          pollingTimersRef.current.delete(jobId);
+          setRunningTests(false);
+          setRunProgressStep(null);
+
+          const runsRes = await fetch(
+            `${apiUrl}/repo/${encodeURIComponent(depot.repo_id)}/tests/runs`
+          );
+          if (runsRes.ok) {
+            const runsData = (await runsRes.json()) as { runs?: TestRunRecord[] };
+            const list = Array.isArray(runsData.runs) ? runsData.runs : [];
+            setTestRuns(list);
+            if (runId) {
+              setSelectedRunId(runId);
+            } else if (list[0]) {
+              setSelectedRunId(list[0].id);
+            }
+          }
+        } catch (err) {
+          pollingTimersRef.current.delete(jobId);
+          setRunningTests(false);
+          setRunProgressStep(null);
+          setErreurRun(
+            err instanceof Error ? err.message : "Erreur pendant le suivi de l'exécution."
+          );
+        }
+      };
+
+      void tick();
+    },
+    [apiUrl, depot.repo_id]
+  );
+
+  // Reprise automatique d'un test_run actif après actualisation
+  useEffect(() => {
+    const activeTestJobs = activeJobs.filter(
+      (j) =>
+        j.job_type === "test_run" &&
+        (j.status === "pending" || j.status === "running")
+    );
+    if (activeTestJobs.length === 0) return;
+    const job = activeTestJobs[0];
+    const runId = typeof job.payload?.run_id === "string" ? job.payload.run_id : null;
+    queueMicrotask(() => {
+      setRunningTests(true);
+      setRunProgressStep(job.progress_step ?? "Reprise du suivi des tests en cours…");
+    });
+    suivreJobTestRun(job.id, runId);
+  }, [activeJobs, suivreJobTestRun]);
+
+  const handleRunRealTests = async (preferredRunner?: string) => {
+    const repoActif = depot.repo_id;
+    setRunningTests(true);
+    setErreurRun(null);
+    setRunProgressStep("Démarrage de la session isolée…");
+
+    try {
+      const res = await fetch(
+        `${apiUrl}/repo/${encodeURIComponent(repoActif)}/tests/run`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            runner: preferredRunner || null,
+            timeout_seconds: 30,
+            use_ai_interpretation: true,
+          }),
+        }
+      );
+      if (!res.ok) {
+        let detail = "";
+        try {
+          const data = (await res.json()) as { detail?: string };
+          if (data.detail) detail = data.detail;
+        } catch {
+          // Ignore
+        }
+        throw new Error(
+          detail
+            ? `Erreur HTTP ${res.status} (${detail})`
+            : `Erreur HTTP ${res.status} lors du lancement des tests.`
+        );
+      }
+      const data = (await res.json()) as {
+        job_id: string;
+        run_id?: string;
+        test_run?: TestRunRecord;
+      };
+      if (data.test_run) {
+        setTestRuns((prev) => [data.test_run as TestRunRecord, ...prev]);
+        setSelectedRunId(data.test_run.id);
+      }
+      suivreJobTestRun(data.job_id, data.run_id ?? null);
+    } catch (err) {
+      setRunningTests(false);
+      setRunProgressStep(null);
+      setErreurRun(
+        err instanceof Error ? err.message : "Impossible de lancer les tests."
+      );
+    }
+  };
+
+  const handleProposeTests = async () => {
+    setChargementProposal(true);
+    setErreurGeneration(null);
+    try {
+      const res = await fetch(
+        `${apiUrl}/repo/${encodeURIComponent(depot.repo_id)}/tests/generate`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ confirmed: false }),
+        }
+      );
+      if (!res.ok) {
+        throw new Error(`Erreur serveur (HTTP ${res.status}).`);
+      }
+      const data = (await res.json()) as { proposal: TestGenerationProposal };
+      setProposal(data.proposal);
+      if (!data.proposal.available && data.proposal.error) {
+        setErreurGeneration(data.proposal.error);
+      }
+    } catch (err) {
+      setErreurGeneration(
+        err instanceof Error ? err.message : "Impossible de proposer des tests."
+      );
+    } finally {
+      setChargementProposal(false);
+    }
+  };
+
+  const handleApproveAndSaveTests = async () => {
+    if (!proposal || proposal.files.length === 0) return;
+    setEnregistrementTests(true);
+    setErreurGeneration(null);
+    try {
+      const res = await fetch(
+        `${apiUrl}/repo/${encodeURIComponent(depot.repo_id)}/tests/generate`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ confirmed: true, files: proposal.files }),
+        }
+      );
+      if (!res.ok) {
+        let detail = "";
+        try {
+          const d = (await res.json()) as { detail?: string };
+          if (d.detail) detail = d.detail;
+        } catch {
+          // Ignore
+        }
+        throw new Error(detail || `Erreur serveur (HTTP ${res.status}).`);
+      }
+      const data = (await res.json()) as { saved_files: string[] };
+      setSavedGeneratedFiles(data.saved_files);
+      setProposal(null);
+      await chargerInspectionEtRuns();
+    } catch (err) {
+      setErreurGeneration(
+        err instanceof Error ? err.message : "Impossible d'enregistrer les tests."
+      );
+    } finally {
+      setEnregistrementTests(false);
+    }
+  };
+
+  const activeRun =
+    testRuns.find((r) => r.id === selectedRunId) ?? testRuns[0] ?? null;
+
+  // Appel direct au plan de tests global : POST /repo/{repoId}/tests/suggest (SANS paramètre file)
+  const handleLancerTestsProjet = async () => {
+    const repoActif = depot.repo_id;
+    if (!repoActif) {
+      setErreurTestsProjet("Aucun projet actif sélectionné.");
+      return;
+    }
+
+    const baseUrl = apiUrl.replace(/\/+$/, "");
+    const endpointUrl = `${baseUrl}/repo/${encodeURIComponent(repoActif)}/tests/suggest`;
+
+    setChargementTestsProjet(true);
+    setErreurTestsProjet(null);
+
+    try {
+      const res = await fetch(endpointUrl, {
+        method: "POST",
+      });
+
+      if (!res.ok) {
+        let detail = "";
+        try {
+          const data = (await res.json()) as { detail?: string };
+          if (data.detail) detail = data.detail;
+        } catch {
+          // Ignore si la réponse n'est pas en JSON
+        }
+        const message = detail
+          ? `Erreur HTTP ${res.status} (${detail}) sur POST ${endpointUrl}`
+          : `Erreur HTTP ${res.status} sur POST ${endpointUrl}`;
+        throw new Error(message);
+      }
+
+      const raw = (await res.json()) as Partial<PlanTestsProjetResponse>;
+      const parsed: PlanTestsProjetResponse = {
+        tests_existants: Array.isArray(raw.tests_existants)
+          ? raw.tests_existants.map(String)
+          : [],
+        zones_a_tester: Array.isArray(raw.zones_a_tester)
+          ? raw.zones_a_tester
+          : [],
+        suggestions_globales: Array.isArray(raw.suggestions_globales)
+          ? raw.suggestions_globales.map(String)
+          : [],
+        nb_fichiers_analyses:
+          typeof raw.nb_fichiers_analyses === "number" &&
+          Number.isFinite(raw.nb_fichiers_analyses)
+            ? raw.nb_fichiers_analyses
+            : 0,
+      };
+
+      setTestsProjetParDepot((prev) => ({ ...prev, [repoActif]: parsed }));
+    } catch (err) {
+      setErreurTestsProjet(
+        err instanceof Error
+          ? err.message
+          : `Impossible de contacter POST ${endpointUrl}.`
+      );
+    } finally {
+      setChargementTestsProjet(false);
+    }
+  };
 
   // Lance une analyse persistée en arrière-plan (dédupliquée côté serveur)
   const lancerAnalyseAsync = async (
@@ -604,13 +924,40 @@ export function ProjectResultsTabs({
           hidden={ongletActif !== "tests"}
         >
           <SuggestedTestsTab
+            repoId={depot.repo_id}
+            projectName={depot.nom}
             fichiers={fichiers}
+            inspection={inspection}
+            dockerStatus={dockerStatus}
+            localRunnerEnabled={localRunnerEnabled}
+            chargementInspect={chargementInspect}
+            erreurInspect={erreurInspect}
+            testRuns={testRuns}
+            activeRun={activeRun}
+            runningTests={runningTests}
+            runProgressStep={runProgressStep}
+            erreurRun={erreurRun}
+            onRefreshInspect={() => void chargerInspectionEtRuns()}
+            onRunRealTests={(runner) => void handleRunRealTests(runner)}
+            onSelectRun={(id) => setSelectedRunId(id)}
+            proposal={proposal}
+            chargementProposal={chargementProposal}
+            enregistrementTests={enregistrementTests}
+            savedGeneratedFiles={savedGeneratedFiles}
+            erreurGeneration={erreurGeneration}
+            onProposeTests={() => void handleProposeTests()}
+            onApproveAndSaveTests={() => void handleApproveAndSaveTests()}
+            onCancelProposal={() => setProposal(null)}
             resultat={resultatTests}
             chargement={chargementTests}
             erreur={erreurTests}
+            resultatProjet={testsProjetParDepot[depot.repo_id] ?? null}
+            chargementProjet={chargementTestsProjet}
+            erreurProjet={erreurTestsProjet}
             onLancerTests={(cible) =>
               void lancerAnalyseAsync("tests", { target: cible })
             }
+            onLancerTestsProjet={() => void handleLancerTestsProjet()}
             onOuvrirSource={onOuvrirSource}
           />
         </div>

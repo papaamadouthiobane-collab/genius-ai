@@ -21,8 +21,18 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 from agent.orchestrator import repondre
+from agent.tools.tests import suggerer_tests, suggerer_tests_projet
 from indexer.indexer import index_repo
 from interface import storage
+from interface.test_engine import (
+    check_docker_status,
+    inspect_project,
+    propose_unit_tests,
+    run_project_tests,
+    save_generated_tests,
+    validate_zip_archive_bytes,
+)
+from interface.test_engine.service import get_generated_tests_dir
 
 # Charge les variables d'environnement depuis .env (notamment GROQ_API_KEY)
 load_dotenv()
@@ -96,6 +106,21 @@ class RestoreConversationRequest(BaseModel):
     status: str = "completed"
     error_message: str | None = None
     created_at: str | None = None
+
+
+class RunTestsRequest(BaseModel):
+    """Corps de requête pour lancer une session d'exécution réelle des tests."""
+
+    runner: str | None = None
+    timeout_seconds: int = 30
+    use_ai_interpretation: bool = True
+
+
+class GenerateTestsRequest(BaseModel):
+    """Corps de requête pour proposer ou valider/enregistrer des tests unitaires générés."""
+
+    confirmed: bool = False
+    files: list[dict[str, str]] = []
 
 
 def _normalize_sources(raw_sources: Any) -> list[dict[str, Any]]:
@@ -376,10 +401,11 @@ async def upload_repo(
             detail="Le fichier ZIP dépasse la limite autorisée de 50 Mo.",
         )
 
-    if not contenu or not zipfile.is_zipfile(io.BytesIO(contenu)):
+    zip_ok, zip_error = validate_zip_archive_bytes(contenu)
+    if not zip_ok:
         raise HTTPException(
             status_code=400,
-            detail="Le fichier envoyé n'est pas une archive ZIP valide.",
+            detail=zip_error or "Le fichier envoyé n'est pas une archive ZIP valide.",
         )
 
     repo_id = f"repo_{int(time.time())}"
@@ -758,6 +784,335 @@ def start_analysis_async(
         "analysis_type": analysis_type,
         "status": "pending",
         "deduplicated": False,
+    }
+
+
+@app.post("/repo/{repo_id}/tests/suggest")
+def suggest_repo_tests(
+    repo_id: str,
+    file: str | None = Query(
+        default=None,
+        description="Chemin relatif optionnel d'un fichier spécifique ; omis = tout le projet.",
+    ),
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Retourne un plan de tests réel pour tout le projet (ou un fichier ciblé) et le persiste."""
+    owner = storage.normalize_owner_id(x_owner_id)
+    _assert_repo_accessible(repo_id, owner)
+
+    project = storage.get_project(repo_id, owner_id=owner)
+    repo_dir = Path(f"demo-repo-{repo_id}").resolve()
+    tree_file = (DOSSIER_INDEX / f"{repo_id}_tree.json").resolve()
+    if not project and not repo_dir.is_dir() and not tree_file.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Projet '{repo_id}' introuvable sur le serveur.",
+        )
+
+    cible = (file or "").strip()
+    if cible:
+        res_fichier = suggerer_tests(repo_id, cible)
+        resultat = {
+            "tests_existants": res_fichier.get("tests_existants", []),
+            "zones_a_tester": res_fichier.get("zones_a_tester", []),
+            "suggestions_globales": res_fichier.get("suggestions", []),
+            "nb_fichiers_analyses": 1,
+        }
+    else:
+        resultat = suggerer_tests_projet(repo_id)
+
+    # Persiste le résultat dans SQLite (sans casser le format de retour attendu)
+    lignes_md = [
+        f"**Plan de tests suggéré pour `{cible or repo_id}`**",
+        "",
+        f"**Tests existants détectés ({len(resultat['tests_existants'])}) :** "
+        + (
+            ", ".join(f"`{t}`" for t in resultat["tests_existants"][:8])
+            if resultat["tests_existants"]
+            else "aucun fichier de test trouvé."
+        ),
+    ]
+    if resultat["zones_a_tester"]:
+        lignes_md.extend(["", "**Zones à tester :**"])
+        for z in resultat["zones_a_tester"][:12]:
+            lignes_md.append(f"- `{z['file']}:{z['start_line']}` — {z['raison']}")
+    if resultat["suggestions_globales"]:
+        lignes_md.extend(["", "**Suggestions :**"])
+        for s in resultat["suggestions_globales"][:12]:
+            lignes_md.append(f"- {s}")
+
+    try:
+        analysis = storage.create_analysis(
+            repo_id=repo_id,
+            analysis_type="tests",
+            owner_id=owner,
+            target=cible or None,
+            question="Suggérer des tests pour tout le projet" if not cible else f"Suggérer des tests pour {cible}",
+            status="running",
+        )
+        storage.update_analysis(
+            analysis["id"],
+            status="completed",
+            response_text="\n".join(lignes_md),
+            sources=[
+                {
+                    "file": str(z.get("file", "")),
+                    "start_line": int(z.get("start_line", 1)),
+                    "end_line": int(z.get("end_line", 1)),
+                }
+                for z in resultat["zones_a_tester"][:12]
+                if isinstance(z, dict) and z.get("file")
+            ],
+            result=resultat,
+        )
+    except Exception:
+        # Ne bloque pas la réponse si la persistance secondaire rencontre une erreur
+        pass
+
+    return {
+        "repo_id": repo_id,
+        **resultat,
+    }
+
+
+def _run_tests_worker(
+    job_id: str,
+    run_id: str,
+    repo_id: str,
+    repo_dir: Path,
+    project_name: str,
+    preferred_runner: str | None,
+    timeout_seconds: int,
+    use_ai_interpretation: bool,
+) -> None:
+    """Exécute réellement les tests en arrière-plan et persiste résultats + interprétation Groq."""
+    storage.update_job(job_id, status="running", progress_step="Inspection et exécution des tests…")
+    storage.update_test_run(run_id, status="running", runner=preferred_runner)
+
+    try:
+        outcome = run_project_tests(
+            repo_id=repo_id,
+            repo_dir=repo_dir,
+            project_name=project_name,
+            preferred_runner=preferred_runner,
+            timeout_seconds=timeout_seconds,
+            use_ai_interpretation=use_ai_interpretation,
+        )
+        inspection = outcome["inspection"]
+        execution = outcome["execution"]
+        ai_interp = outcome["ai_interpretation"]
+        metrics = execution.get("metrics") or {}
+        exec_plan = inspection.get("execution_plan") or {}
+        exec_status = str(execution.get("status", "execution_error"))
+
+        saved_run = storage.update_test_run(
+            run_id,
+            status=exec_status,
+            sandbox_mode=execution.get("sandbox_mode"),
+            runner=exec_plan.get("runner") or preferred_runner,
+            docker_image=execution.get("docker_image"),
+            command=execution.get("command") or [],
+            exit_code=execution.get("exit_code"),
+            duration_ms=int(execution.get("duration_ms") or 0),
+            discovered=metrics.get("discovered"),
+            passed=int(metrics.get("passed") or 0),
+            failed=int(metrics.get("failed") or 0),
+            skipped=int(metrics.get("skipped") or 0),
+            errors=int(metrics.get("errors") or 0),
+            stdout=str(execution.get("stdout") or ""),
+            stderr=str(execution.get("stderr") or ""),
+            error_message=execution.get("error_message"),
+            inspection=inspection,
+            execution=execution,
+            ai_interpretation=ai_interp,
+        )
+        job_status = "completed" if exec_status in {"passed", "failed", "no_tests"} else "failed"
+        storage.update_job(
+            job_id,
+            status=job_status,
+            progress_step="Terminé" if job_status == "completed" else (execution.get("error_message") or "Échec"),
+            result={"run_id": run_id, "test_run": saved_run},
+            error_message=None if job_status == "completed" else execution.get("error_message"),
+        )
+    except Exception as exc:
+        err_msg = f"Erreur interne pendant l'exécution des tests : {exc}"
+        storage.update_test_run(run_id, status="execution_error", error_message=err_msg)
+        storage.update_job(job_id, status="failed", progress_step="Échec", error_message=err_msg)
+
+
+@app.get("/repo/{repo_id}/tests/inspect")
+def inspect_repo_tests(
+    repo_id: str,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Inspecte un projet : langages, frameworks, configs, dépendances, tests découverts et statut Docker."""
+    owner = storage.normalize_owner_id(x_owner_id)
+    _assert_repo_accessible(repo_id, owner)
+
+    project = storage.get_project(repo_id, owner_id=owner)
+    repo_dir = storage.resolve_repo_dir(repo_id)
+    if not project and not repo_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Projet '{repo_id}' introuvable sur le serveur.")
+
+    gen_dir = get_generated_tests_dir(repo_id)
+    inspection = inspect_project(
+        repo_id=repo_id,
+        repo_dir=repo_dir,
+        project_name=project["nom"] if project else repo_id,
+        generated_dir=gen_dir if gen_dir.is_dir() else None,
+    )
+    docker_status = check_docker_status()
+    return {
+        "inspection": inspection.to_dict(),
+        "docker": docker_status,
+        "local_runner_enabled": os.getenv("GENIUS_ALLOW_UNSAFE_LOCAL_RUNNER", "").strip() == "1",
+    }
+
+
+@app.post("/repo/{repo_id}/tests/run")
+def start_repo_tests_run(
+    repo_id: str,
+    payload: RunTestsRequest | None = None,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Démarre une session asynchrone d'exécution réelle des tests (isolée + dédupliquée)."""
+    owner = storage.normalize_owner_id(x_owner_id)
+    _assert_repo_accessible(repo_id, owner)
+
+    project = storage.get_project(repo_id, owner_id=owner)
+    repo_dir = storage.resolve_repo_dir(repo_id)
+    if not project and not repo_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Projet '{repo_id}' introuvable sur le serveur.")
+
+    opts = payload or RunTestsRequest()
+    preferred_runner = (opts.runner or "").strip() or None
+    bounded_timeout = max(1, min(int(opts.timeout_seconds), 120))
+
+    req_key = storage.compute_request_key(repo_id, "test_run", preferred_runner or "auto")
+    existing_job = storage.find_active_job_by_key(req_key, owner_id=owner)
+    if existing_job:
+        jpayload = existing_job.get("payload") or {}
+        return {
+            "job_id": existing_job["id"],
+            "run_id": jpayload.get("run_id"),
+            "status": existing_job["status"],
+            "deduplicated": True,
+        }
+
+    job = storage.create_job(
+        repo_id=repo_id,
+        job_type="test_run",
+        owner_id=owner,
+        request_key=req_key,
+        status="pending",
+        progress_step="Préparation de l'environnement isolé…",
+        payload={"runner": preferred_runner},
+    )
+    run = storage.create_test_run(
+        repo_id=repo_id,
+        owner_id=owner,
+        job_id=job["id"],
+        runner=preferred_runner,
+        status="pending",
+    )
+    storage.update_job(
+        job["id"],
+        status="pending",
+        progress_step="Préparation de l'environnement isolé…",
+        payload={"runner": preferred_runner, "run_id": run["id"]},
+    )
+
+    project_name = project["nom"] if project else repo_id
+    thread = threading.Thread(
+        target=_run_tests_worker,
+        args=(
+            job["id"],
+            run["id"],
+            repo_id,
+            repo_dir,
+            project_name,
+            preferred_runner,
+            bounded_timeout,
+            opts.use_ai_interpretation,
+        ),
+        daemon=True,
+    )
+    thread.start()
+
+    return {
+        "job_id": job["id"],
+        "run_id": run["id"],
+        "test_run": run,
+        "status": "pending",
+        "deduplicated": False,
+    }
+
+
+@app.get("/repo/{repo_id}/tests/runs")
+def get_repo_test_runs(
+    repo_id: str,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Retourne l'historique persisté des exécutions de tests pour ce projet."""
+    owner = storage.normalize_owner_id(x_owner_id)
+    _assert_repo_accessible(repo_id, owner)
+    runs = storage.list_test_runs(repo_id, owner_id=owner)
+    return {"repo_id": repo_id, "runs": runs, "count": len(runs)}
+
+
+@app.get("/tests/runs/{run_id}")
+def get_single_test_run(
+    run_id: str,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Retourne le détail complet d'une session d'exécution réelle des tests."""
+    owner = storage.normalize_owner_id(x_owner_id)
+    run = storage.get_test_run(run_id, owner_id=owner)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"Session de test '{run_id}' introuvable.")
+    return {"test_run": run}
+
+
+@app.post("/repo/{repo_id}/tests/generate")
+def generate_repo_tests(
+    repo_id: str,
+    payload: GenerateTestsRequest,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Propose des tests unitaires (confirmed=false) ou les sauvegarde après accord explicite (confirmed=true)."""
+    owner = storage.normalize_owner_id(x_owner_id)
+    _assert_repo_accessible(repo_id, owner)
+
+    project = storage.get_project(repo_id, owner_id=owner)
+    repo_dir = storage.resolve_repo_dir(repo_id)
+    if not project and not repo_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Projet '{repo_id}' introuvable sur le serveur.")
+
+    if not payload.confirmed:
+        inspection = inspect_project(
+            repo_id=repo_id,
+            repo_dir=repo_dir,
+            project_name=project["nom"] if project else repo_id,
+        )
+        proposal = propose_unit_tests(repo_dir, inspection)
+        return {
+            "confirmed": False,
+            "proposal": proposal,
+            "saved_files": [],
+        }
+
+    if not payload.files:
+        raise HTTPException(status_code=400, detail="Aucun fichier de test approuvé à enregistrer.")
+
+    try:
+        saved_files = save_generated_tests(repo_id, payload.files)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "confirmed": True,
+        "saved_files": saved_files,
+        "note": "Tests enregistrés dans un dossier isolé (indexes/generated_tests) sans modifier le projet original.",
     }
 
 

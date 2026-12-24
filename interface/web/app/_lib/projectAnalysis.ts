@@ -197,6 +197,121 @@ export interface ResultatTestsParse {
   sources: Source[];
 }
 
+export interface PlanTestsProjetResponse {
+  tests_existants: string[];
+  zones_a_tester: ZoneATester[];
+  suggestions_globales: string[];
+  nb_fichiers_analyses: number;
+}
+
+export interface ExecutionPlanInfo {
+  runner: string;
+  language: string;
+  command: string[];
+  docker_image: string;
+  description: string;
+  working_subdir: string;
+  missing_dependency_hint?: string | null;
+}
+
+export interface SecurityFindingInfo {
+  file: string;
+  line: number;
+  pattern: string;
+  severity: "high" | "medium" | "low";
+  message: string;
+}
+
+export interface ProjectInspectionInfo {
+  repo_id: string;
+  project_name: string;
+  languages: string[];
+  frameworks: string[];
+  config_files: string[];
+  dependencies: Record<string, string[]>;
+  test_files: string[];
+  generated_test_files: string[];
+  has_tests: boolean;
+  execution_plan: ExecutionPlanInfo | null;
+  alternative_plans: ExecutionPlanInfo[];
+  security_findings: SecurityFindingInfo[];
+  warnings: string[];
+}
+
+export interface DockerStatusInfo {
+  installed: boolean;
+  available: boolean;
+  version: string | null;
+  error: string | null;
+}
+
+export interface InspectTestsResponse {
+  inspection: ProjectInspectionInfo;
+  docker: DockerStatusInfo;
+  local_runner_enabled: boolean;
+}
+
+export interface AIInterpretationInfo {
+  available: boolean;
+  summary: string;
+  passed_explanation: string;
+  failures_analysis: string;
+  technical_errors: string;
+  recommendations: string[];
+  raw_text?: string;
+  error_message?: string | null;
+}
+
+export interface TestRunRecord {
+  id: string;
+  repo_id: string;
+  job_id: string | null;
+  status:
+    | "pending"
+    | "running"
+    | "passed"
+    | "failed"
+    | "timeout"
+    | "docker_unavailable"
+    | "docker_error"
+    | "missing_dependency"
+    | "config_error"
+    | "no_tests"
+    | "execution_error"
+    | "interrupted";
+  sandbox_mode: "docker" | "local_restricted" | "none" | null;
+  runner: string | null;
+  docker_image: string | null;
+  command: string[];
+  exit_code: number | null;
+  duration_ms: number;
+  discovered: number | null;
+  passed: number;
+  failed: number;
+  skipped: number;
+  errors: number;
+  stdout: string;
+  stderr: string;
+  error_message: string | null;
+  inspection: ProjectInspectionInfo | null;
+  ai_interpretation: AIInterpretationInfo | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GeneratedTestFile {
+  filename: string;
+  language: string;
+  content: string;
+}
+
+export interface TestGenerationProposal {
+  available: boolean;
+  summary: string;
+  files: GeneratedTestFile[];
+  error?: string | null;
+}
+
 // Règles d'exclusion réelles copiées depuis agent/tools/search.py
 export const SEARCH_IGNORE_FILES = new Set([
   ".gitignore",
@@ -525,7 +640,7 @@ function parserReferenceLigne(ref: string): {
   };
 }
 
-// Parse la sortie Markdown réelle de `analyser_qualite` dans orchestrator.py
+// Parse la sortie Markdown réelle de `analyser_qualite` en observations pédagogiques
 export function parserReponseQualite(
   reponse: string,
   sources: Source[]
@@ -544,39 +659,73 @@ export function parserReponseQualite(
     const matchPuces = lignes[i].match(/^-\s+`([^`]+)`\s+—\s+(.+)$/);
     if (!matchPuces) continue;
     const ref = parserReferenceLigne(matchPuces[1]);
-    const desc = matchPuces[2].trim();
-    const descLower = desc.toLowerCase();
+    const descBrute = matchPuces[2].trim();
+    const descLower = descBrute.toLowerCase();
 
     let type: TypeProblemeCode = "qualite";
     let gravite: GraviteProbleme = "faible";
-    let titre = "Signal de qualité";
+    let titre = "Point d'attention sur la qualité";
+    let description = descBrute;
+    let explication =
+      "Ce point est issu d'une vérification automatique du code. Il mérite une relecture dans le contexte de ton projet.";
     let correction: string | undefined;
 
     if (descLower.includes("fonction") && descLower.includes("lignes")) {
+      const matchFn = descBrute.match(/'([^']+)'/);
+      const matchLen = descBrute.match(/fait\s+(\d+)\s+lignes/i);
+      const nomFn = matchFn ? matchFn[1] : "cette fonction";
+      const nbLignes = matchLen ? ` (${matchLen[1]} lignes)` : "";
       type = "qualite";
       gravite = "elevee";
-      titre = "Fonction trop longue";
-      correction = "Découper cette fonction en sous-fonctions plus courtes et lisibles.";
+      titre = `Fonction volumineuse : ${nomFn}`;
+      description = `La fonction ${nomFn} concentre beaucoup de logique${nbLignes}, ce qui rend sa lecture et ses modifications plus délicates.`;
+      explication =
+        "Une fonction trop longue cumule souvent plusieurs responsabilités. En génie logiciel, il est plus sûr et plus simple de tester et maintenir de petites fonctions dédiées à une seule tâche.";
+      correction =
+        "Identifie les étapes distinctes dans cette fonction et extrais chacune dans une sous-fonction clairement nommée.";
     } else if (descLower.includes("répétée") || descLower.includes("repetee")) {
+      const matchRep = descBrute.match(/r[eé]p[eé]t[eé]e\s+(\d+)\s+fois/i);
+      const nbFois = matchRep ? ` (${matchRep[1]} occurrences)` : "";
       type = "qualite";
       gravite = "moyenne";
-      titre = "Code dupliqué (ligne répétée)";
-      correction = "Extraire le bloc répété dans une fonction ou une constante partagée.";
+      titre = "Logique répétée plusieurs fois";
+      description = `Un même extrait de code apparaît à plusieurs endroits dans ce fichier${nbFois}.`;
+      explication =
+        "La duplication augmente le risque d'oubli : si une règle métier change, il faut penser à la corriger partout. La factorisation rend le code plus cohérent.";
+      correction =
+        "Regroupe le comportement répété dans une fonction réutilisable ou une constante partagée, puis appelle-la aux différents endroits.";
     } else if (descLower.includes("fixme") || descLower.includes("hack")) {
+      const estHack = descLower.includes("hack");
       type = "avertissement";
       gravite = "moyenne";
-      titre = "Marqueur de dette (FIXME/HACK)";
-      correction = "Traiter le point signalé dans le commentaire avant la mise en production.";
+      titre = estHack ? "Contournement temporaire signalé" : "Correctif laissé en suspens";
+      description = estHack
+        ? "Un commentaire indique une solution de contournement dans ce passage."
+        : "Un commentaire signale un comportement à corriger ultérieurement.";
+      explication =
+        "Ce n'est pas nécessairement une panne active, mais ces passages cachent souvent des fragilités, des effets de bord ou des hypothèses temporaires.";
+      correction =
+        "Relis ce passage et vérifie si le contournement est toujours nécessaire ou s'il peut être remplacé par une implémentation pérenne.";
     } else if (descLower.includes("todo")) {
-      type = "suggestion";
+      type = "avertissement";
       gravite = "faible";
-      titre = "Commentaire TODO à planifier";
-      correction = "Vérifier si la tâche restante doit être réalisée ou retirée.";
+      titre = "Travail restant mentionné dans le code";
+      description =
+        "Un commentaire rappelle une tâche ou une amélioration qui n'a pas encore été finalisée.";
+      explication =
+        "Garder une trace des tâches inachevées aide à vérifier qu'aucune fonctionnalité attendue ou sécurité importante n'a été oubliée avant la livraison.";
+      correction =
+        "Confirme s'il faut terminer cette tâche maintenant, la planifier ou supprimer le commentaire s'il est obsolète.";
     } else if (descLower.includes("caractères") || descLower.includes("caracteres")) {
-      type = "suggestion";
+      type = "qualite";
       gravite = "faible";
-      titre = "Ligne dépassant 120 caractères";
-      correction = "Retourner à la ligne pour améliorer la lisibilité.";
+      titre = "Lisibilité : ligne très longue";
+      description =
+        "Cette ligne est difficile à lire d'un coup d'œil sans faire défiler horizontalement.";
+      explication =
+        "Des lignes plus courtes facilitent la lecture en équipe, les revues de code et la comparaison des modifications dans Git.";
+      correction =
+        "Découpe l'expression sur plusieurs lignes ou introduis une variable intermédiaire au nom explicite.";
     }
 
     items.push({
@@ -587,9 +736,8 @@ export function parserReponseQualite(
       fichier: ref.fichier,
       ligneDebut: ref.debut,
       ligneFin: ref.fin,
-      description: desc,
-      explication:
-        "Signal détecté par analyse statique heuristique (agent/tools/quality.py) — à confirmer selon le contexte du projet.",
+      description,
+      explication,
       correction,
       verifie: false,
       sourceOutil: "analyser_qualite",
@@ -601,13 +749,15 @@ export function parserReponseQualite(
     sources.forEach((s, idx) => {
       items.push({
         id: `qual-src-${idx}`,
-        titre: "Point signalé par l'analyse",
-        type: "qualite",
+        titre: "Passage à relire",
+        type: "avertissement",
         gravite: "moyenne",
         fichier: s.file,
         ligneDebut: s.start_line,
         ligneFin: s.end_line,
-        description: "Référence retournée par analyser_qualite.",
+        description: "Ce passage a été relevé par l'analyse automatique du code.",
+        explication:
+          "Vérifie manuellement ce fichier pour confirmer s'il nécessite une amélioration.",
         verifie: false,
         sourceOutil: "analyser_qualite",
       });

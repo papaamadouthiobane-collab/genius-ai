@@ -1,6 +1,6 @@
 "use client";
 
-import { ReactNode, useState } from "react";
+import { ReactNode, useMemo, useState } from "react";
 import {
   GraviteProbleme,
   ProblemeCodeItem,
@@ -24,18 +24,70 @@ interface CodeAnalysisTabProps {
   renderMarkdown: (texte: string) => ReactNode;
 }
 
-const LABELS_TYPE: Record<TypeProblemeCode, string> = {
-  erreur: "Erreurs",
-  qualite: "Qualité",
-  avertissement: "Avertissements",
-  suggestion: "Suggestions",
-};
+const CATEGORIES: Array<{
+  id: TypeProblemeCode;
+  label: string;
+  labelCourt: string;
+  description: string;
+  badgeClass: string;
+  accentCard: string;
+  statText: string;
+}> = [
+  {
+    id: "erreur",
+    label: "Erreurs détectées",
+    labelCourt: "Erreurs",
+    description: "Anomalies confirmées qui empêchent le bon fonctionnement.",
+    badgeClass: "border-red-500/45 bg-red-500/15 text-red-300",
+    accentCard: "border-red-500/35",
+    statText: "text-red-300",
+  },
+  {
+    id: "qualite",
+    label: "Problèmes de qualité du code",
+    labelCourt: "Qualité",
+    description: "Points qui nuisent à la lisibilité ou à la maintenance.",
+    badgeClass: "border-orange-500/45 bg-orange-500/15 text-orange-300",
+    accentCard: "border-orange-500/35",
+    statText: "text-orange-300",
+  },
+  {
+    id: "avertissement",
+    label: "Risques potentiels à vérifier",
+    labelCourt: "Risques",
+    description: "Passages sensibles ou incomplets à relire manuellement.",
+    badgeClass: "border-amber-500/45 bg-amber-500/15 text-amber-300",
+    accentCard: "border-amber-500/35",
+    statText: "text-amber-300",
+  },
+  {
+    id: "suggestion",
+    label: "Suggestions d'amélioration de l'IA",
+    labelCourt: "Suggestions IA",
+    description: "Pistes et hypothèses proposées par l'assistant, à valider.",
+    badgeClass: "border-cyan-500/45 bg-cyan-500/15 text-cyan-300",
+    accentCard: "border-cyan-500/35",
+    statText: "text-cyan-300",
+  },
+];
 
-const STYLES_GRAVITE: Record<GraviteProbleme, string> = {
-  critique: "border-red-500/50 bg-red-500/20 text-red-300",
-  elevee: "border-orange-500/45 bg-orange-500/15 text-orange-300",
-  moyenne: "border-amber-500/45 bg-amber-500/15 text-amber-300",
-  faible: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+const STYLES_GRAVITE: Record<GraviteProbleme, { label: string; classe: string }> = {
+  critique: {
+    label: "Critique",
+    classe: "border-red-500/50 bg-red-500/20 text-red-300",
+  },
+  elevee: {
+    label: "Élevée",
+    classe: "border-orange-500/45 bg-orange-500/15 text-orange-300",
+  },
+  moyenne: {
+    label: "Moyenne",
+    classe: "border-amber-500/45 bg-amber-500/15 text-amber-300",
+  },
+  faible: {
+    label: "Faible",
+    classe: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+  },
 };
 
 export function CodeAnalysisTab({
@@ -58,68 +110,104 @@ export function CodeAnalysisTab({
   const [filtreType, setFiltreType] = useState<"tous" | TypeProblemeCode>("tous");
   const [filtreGravite, setFiltreGravite] = useState<"toutes" | GraviteProbleme>("toutes");
 
-  const problemesFiltres = problemes.filter((item) => {
-    if (filtreType !== "tous" && item.type !== filtreType) return false;
-    if (filtreGravite !== "toutes" && item.gravite !== filtreGravite) return false;
-    return true;
-  });
+  // Un diagnostic IA issu d'un message d'erreur collé par l'utilisateur reste une piste à valider,
+  // jamais une erreur confirmée automatiquement.
+  const nbSuggestionsIa =
+    problemes.filter((p) => p.type === "suggestion").length +
+    (diagnosticErreur ? 1 : 0);
 
-  const comptes = {
+  const comptes: Record<TypeProblemeCode, number> = {
     erreur: problemes.filter((p) => p.type === "erreur").length,
     qualite: problemes.filter((p) => p.type === "qualite").length,
     avertissement: problemes.filter((p) => p.type === "avertissement").length,
-    suggestion: problemes.filter((p) => p.type === "suggestion").length,
+    suggestion: nbSuggestionsIa,
   };
+
+  const totalElements =
+    comptes.erreur + comptes.qualite + comptes.avertissement + comptes.suggestion;
+
+  const problemesFiltres = useMemo(
+    () =>
+      problemes.filter((item) => {
+        if (filtreType !== "tous" && item.type !== filtreType) return false;
+        if (filtreGravite !== "toutes" && item.gravite !== filtreGravite) return false;
+        return true;
+      }),
+    [problemes, filtreType, filtreGravite]
+  );
+
+  const afficherDiagnosticIa =
+    diagnosticErreur !== null &&
+    (filtreType === "tous" || filtreType === "suggestion") &&
+    (filtreGravite === "toutes" || filtreGravite === "moyenne");
+
+  const metaCategorie = (type: TypeProblemeCode) =>
+    CATEGORIES.find((c) => c.id === type) ?? CATEGORIES[1];
 
   return (
     <div className="space-y-6">
-      {/* Avertissement transparence */}
-      <div className="rounded-xl border border-orange-500/35 bg-orange-500/10 px-4 py-2.5 text-xs leading-relaxed text-orange-300">
-        <strong>Transparence :</strong> le backend exécute des heuristiques statiques (
-        <code className="font-mono">analyser_qualite</code> : fonctions &gt; 40 lignes,
-        lignes &gt; 120 car., doublons, <code className="font-mono">TODO/FIXME/HACK</code>)
-        et non un compilateur/linter. Ces signaux et suggestions IA ne sont pas des
-        erreurs confirmées sans vérification.
-      </div>
+      {/* En-tête du rapport de diagnostic */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-700/60 bg-slate-950/60 p-4">
+        <div className="space-y-0.5">
+          <h3 className="text-base font-bold text-slate-100">
+            Rapport de diagnostic du projet
+          </h3>
+          <p className="text-xs text-slate-400">
+            Vue claire et pédagogique distinguant les erreurs confirmées, la qualité,
+            les risques à vérifier et les pistes de l&apos;IA.
+          </p>
+        </div>
 
-      {/* Contrôles : Analyse de qualité + Diagnostic d'erreur */}
-      <div className="grid gap-4 lg:grid-cols-2">
-        <div className="space-y-3 rounded-2xl border border-slate-700/60 bg-slate-950/60 p-4">
-          <div className="flex items-center justify-between gap-2">
+        {scoreQualite !== null && (
+          <div className="flex items-center gap-3 rounded-xl border border-slate-700/70 bg-slate-900/80 px-4 py-2">
             <div>
-              <h4 className="text-sm font-bold text-slate-100">
-                Analyse de qualité (<code className="font-mono text-xs text-orange-300">analyser_qualite</code>)
-              </h4>
+              <p className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
+                Indice de santé
+              </p>
               <p className="text-[11px] text-slate-400">
-                Cible les 20 plus gros fichiers ou un fichier précis.
+                {scoreQualite >= 80
+                  ? "Bon état général"
+                  : scoreQualite >= 60
+                    ? "Points à améliorer"
+                    : "Attention recommandée"}
               </p>
             </div>
-            {scoreQualite !== null && (
-              <div className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-1 text-center">
-                <span className="block text-[10px] uppercase text-slate-400">Score</span>
-                <span
-                  className={`font-mono text-base font-bold ${
-                    scoreQualite >= 80
-                      ? "text-emerald-300"
-                      : scoreQualite >= 60
-                        ? "text-amber-300"
-                        : "text-red-300"
-                  }`}
-                >
-                  {scoreQualite}/100
-                </span>
-              </div>
-            )}
+            <span
+              className={`font-mono text-2xl font-bold ${
+                scoreQualite >= 80
+                  ? "text-emerald-300"
+                  : scoreQualite >= 60
+                    ? "text-amber-300"
+                    : "text-red-300"
+              }`}
+            >
+              {scoreQualite}/100
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Lancer un diagnostic ou expliquer une erreur */}
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div className="space-y-3 rounded-2xl border border-slate-700/60 bg-slate-950/55 p-4">
+          <div>
+            <h4 className="text-sm font-semibold text-slate-100">
+              Examiner la qualité du code
+            </h4>
+            <p className="text-xs text-slate-400">
+              Analyse l&apos;ensemble du projet ou un fichier spécifique pour repérer les
+              points à améliorer.
+            </p>
           </div>
 
           <div className="flex flex-col gap-2 sm:flex-row">
             <select
               value={fichierCible}
               onChange={(e) => setFichierCible(e.target.value)}
-              aria-label="Fichier cible pour l'analyse de qualité"
+              aria-label="Portée du diagnostic"
               className="min-w-0 flex-1 rounded-xl border border-slate-700/70 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-400/70"
             >
-              <option value="">Tout le dépôt (top 20 fichiers)</option>
+              <option value="">Tout le projet</option>
               {fichiers.map((f) => (
                 <option key={f} value={f}>
                   {f}
@@ -132,24 +220,28 @@ export function CodeAnalysisTab({
               onClick={() => onLancerQualite(fichierCible || undefined)}
               className="shrink-0 rounded-xl bg-gradient-to-r from-blue-500 to-cyan-500 px-4 py-2 text-xs font-semibold text-white transition hover:from-blue-400 hover:to-cyan-400 disabled:opacity-50"
             >
-              {chargementQualite ? "Analyse…" : "Analyser la qualité"}
+              {chargementQualite ? "Analyse en cours…" : "Lancer le diagnostic"}
             </button>
           </div>
 
           {erreurQualite && (
-            <div role="alert" className="rounded-xl border border-red-500/40 bg-red-950/50 px-3 py-2 text-xs text-red-200">
+            <div
+              role="alert"
+              className="rounded-xl border border-red-500/40 bg-red-950/50 px-3 py-2 text-xs text-red-200"
+            >
               {erreurQualite}
             </div>
           )}
         </div>
 
-        <div className="space-y-3 rounded-2xl border border-slate-700/60 bg-slate-950/60 p-4">
+        <div className="space-y-3 rounded-2xl border border-slate-700/60 bg-slate-950/55 p-4">
           <div>
-            <h4 className="text-sm font-bold text-slate-100">
-              Diagnostic d&apos;erreur (<code className="font-mono text-xs text-red-300">analyser_erreur</code>)
+            <h4 className="text-sm font-semibold text-slate-100">
+              Comprendre une erreur rencontrée
             </h4>
-            <p className="text-[11px] text-slate-400">
-              Colle un message d&apos;erreur réel ou une exception pour localiser la cause probable.
+            <p className="text-xs text-slate-400">
+              Colle un message d&apos;erreur réel pour obtenir une hypothèse d&apos;explication
+              et une piste de correction.
             </p>
           </div>
 
@@ -158,63 +250,60 @@ export function CodeAnalysisTab({
               type="text"
               value={messageErreur}
               onChange={(e) => setMessageErreur(e.target.value)}
-              placeholder="Ex : Call to undefined method …"
-              aria-label="Message d'erreur à diagnostiquer"
-              className="min-w-0 flex-1 rounded-xl border border-slate-700/70 bg-slate-900 px-3 py-2 text-xs text-slate-100 placeholder-slate-400 outline-none focus:border-red-400/70"
+              placeholder="Colle ici ton message d'erreur…"
+              aria-label="Message d'erreur à analyser"
+              className="min-w-0 flex-1 rounded-xl border border-slate-700/70 bg-slate-900 px-3 py-2 text-xs text-slate-100 placeholder-slate-400 outline-none focus:border-cyan-400/70"
             />
             <button
               type="button"
               disabled={chargementErreur || !messageErreur.trim()}
               onClick={() => onAnalyserErreur(messageErreur.trim())}
-              className="shrink-0 rounded-xl border border-red-500/60 bg-red-600/85 px-4 py-2 text-xs font-semibold text-white transition hover:bg-red-500 disabled:opacity-50"
+              className="shrink-0 rounded-xl border border-cyan-500/50 bg-cyan-500/20 px-4 py-2 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/30 disabled:opacity-50"
             >
-              {chargementErreur ? "Diagnostic…" : "Diagnostiquer"}
+              {chargementErreur ? "Recherche…" : "Analyser"}
             </button>
           </div>
 
           {erreurDiagnostic && (
-            <div role="alert" className="rounded-xl border border-red-500/40 bg-red-950/50 px-3 py-2 text-xs text-red-200">
+            <div
+              role="alert"
+              className="rounded-xl border border-red-500/40 bg-red-950/50 px-3 py-2 text-xs text-red-200"
+            >
               {erreurDiagnostic}
             </div>
           )}
         </div>
       </div>
 
-      {/* Résultat du diagnostic d'erreur réel */}
-      {diagnosticErreur && (
-        <div className="space-y-3 rounded-2xl border border-red-500/40 border-l-4 border-l-red-500 bg-red-950/25 p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h4 className="text-sm font-bold text-red-300">
-              Diagnostic proposé par l&apos;agent (non vérifié par exécution)
-            </h4>
-            <span className="rounded-full border border-red-500/40 bg-red-500/15 px-2.5 py-0.5 text-[10px] font-medium text-red-300">
-              analyse_erreur
-            </span>
-          </div>
-          <p className="font-mono text-xs text-slate-300">
-            Requête : {diagnosticErreur.message}
-          </p>
-          <div>{renderMarkdown(diagnosticErreur.texte)}</div>
-          {diagnosticErreur.sources.length > 0 && (
-            <div className="flex flex-wrap gap-2 border-t border-red-500/20 pt-3">
-              {diagnosticErreur.sources.map((s, idx) => (
-                <button
-                  key={`${s.file}-${s.start_line}-${idx}`}
-                  type="button"
-                  onClick={() => onOuvrirSource({ ...s, outil: "analyser_erreur", erreur: true })}
-                  className="rounded-lg border border-red-500/40 bg-slate-950/70 px-2.5 py-1 font-mono text-[11px] text-red-200 transition hover:border-red-400"
-                >
-                  {s.file}:{s.start_line}
-                  {s.end_line !== s.start_line ? `-${s.end_line}` : ""}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+      {/* Cartes cliquables des 4 catégories (servent aussi de filtre rapide) */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {CATEGORIES.map((cat) => {
+          const actif = filtreType === cat.id;
+          return (
+            <button
+              key={cat.id}
+              type="button"
+              onClick={() => setFiltreType(actif ? "tous" : cat.id)}
+              className={`rounded-2xl border p-3.5 text-left transition focus:outline-none focus:ring-2 focus:ring-cyan-400/60 ${
+                actif
+                  ? `${cat.accentCard} bg-slate-900/90 ring-1 ring-current/30`
+                  : "border-slate-700/60 bg-slate-950/50 hover:border-slate-600"
+              }`}
+            >
+              <p className="text-[11px] font-medium text-slate-300">{cat.label}</p>
+              <p className={`mt-1 text-2xl font-bold ${cat.statText}`}>
+                {comptes[cat.id]}
+              </p>
+              <p className="mt-1 text-[11px] leading-snug text-slate-500">
+                {cat.description}
+              </p>
+            </button>
+          );
+        })}
+      </div>
 
-      {/* Catégories + filtres */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {/* Barre de filtres catégorie + gravité */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
@@ -225,20 +314,20 @@ export function CodeAnalysisTab({
                 : "border-slate-700/70 bg-slate-950/60 text-slate-300 hover:border-slate-500"
             }`}
           >
-            Tous ({problemes.length})
+            Toutes ({totalElements})
           </button>
-          {(Object.keys(LABELS_TYPE) as TypeProblemeCode[]).map((type) => (
+          {CATEGORIES.map((cat) => (
             <button
-              key={type}
+              key={cat.id}
               type="button"
-              onClick={() => setFiltreType(type)}
+              onClick={() => setFiltreType(cat.id)}
               className={`rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
-                filtreType === type
-                  ? "border-cyan-400/60 bg-cyan-500/20 text-cyan-200"
+                filtreType === cat.id
+                  ? cat.badgeClass
                   : "border-slate-700/70 bg-slate-950/60 text-slate-300 hover:border-slate-500"
               }`}
             >
-              {LABELS_TYPE[type]} ({comptes[type]})
+              {cat.labelCourt} ({comptes[cat.id]})
             </button>
           ))}
         </div>
@@ -257,83 +346,220 @@ export function CodeAnalysisTab({
         </select>
       </div>
 
-      {/* Liste des signaux */}
-      {chargementQualite ? (
-        <div className="flex items-center gap-2.5 py-6 text-sm text-cyan-300">
+      {/* Chargement */}
+      {(chargementQualite || chargementErreur) && (
+        <div className="flex items-center gap-2.5 rounded-xl border border-cyan-500/30 bg-slate-950/60 px-4 py-3 text-xs text-cyan-300">
           <span className="h-4 w-4 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
-          <span>Analyse statique de la qualité en cours…</span>
-        </div>
-      ) : problemes.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-slate-700/70 bg-slate-950/40 p-8 text-center text-xs text-slate-400">
-          {scoreQualite !== null
-            ? `Aucun signal de dette technique détecté sur ${cibleQualite ?? "ce dépôt"} (score : ${scoreQualite}/100).`
-            : "Lance l'analyse de qualité ci-dessus pour inspecter les signaux techniques du dépôt."}
-        </div>
-      ) : problemesFiltres.length === 0 ? (
-        <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-6 text-center text-xs text-slate-400">
-          Aucun élément ne correspond aux filtres sélectionnés.
-        </div>
-      ) : (
-        <div className="space-y-3">
-          {problemesFiltres.map((item) => (
-            <div
-              key={item.id}
-              className="space-y-2.5 rounded-2xl border border-slate-700/60 bg-slate-950/60 p-4"
-            >
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <h5 className="text-sm font-semibold text-slate-100">{item.titre}</h5>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onOuvrirSource({
-                        file: item.fichier,
-                        start_line: item.ligneDebut ?? 1,
-                        end_line: item.ligneFin ?? item.ligneDebut ?? 1,
-                        outil: item.sourceOutil,
-                      })
-                    }
-                    className="mt-0.5 font-mono text-xs text-cyan-300 hover:underline"
-                  >
-                    {item.fichier}
-                    {item.ligneDebut ? `:${item.ligneDebut}` : ""}
-                    {item.ligneFin && item.ligneFin !== item.ligneDebut
-                      ? `-${item.ligneFin}`
-                      : ""}
-                  </button>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium capitalize ${STYLES_GRAVITE[item.gravite]}`}>
-                    {item.gravite}
-                  </span>
-                  <span className="rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 text-[10px] text-slate-300">
-                    {LABELS_TYPE[item.type]}
-                  </span>
-                  {!item.verifie && (
-                    <span className="rounded-full border border-orange-500/35 bg-orange-500/10 px-2 py-0.5 text-[10px] text-orange-300">
-                      Heuristique
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              <p className="text-xs leading-relaxed text-slate-200">{item.description}</p>
-
-              {item.explication && (
-                <p className="text-[11px] text-slate-400">
-                  <strong className="text-slate-300">Note :</strong> {item.explication}
-                </p>
-              )}
-
-              {item.correction && (
-                <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
-                  <strong>Piste proposée :</strong> {item.correction}
-                </div>
-              )}
-            </div>
-          ))}
+          <span>
+            {chargementQualite
+              ? "Analyse du projet en cours, le rapport apparaîtra ici automatiquement…"
+              : "Recherche d'une piste d'explication pour le message d'erreur…"}
+          </span>
         </div>
       )}
+
+      {/* Message spécifique pour la catégorie « Erreurs détectées » */}
+      {filtreType === "erreur" && comptes.erreur === 0 && (
+        <div className="rounded-2xl border border-dashed border-slate-700/70 bg-slate-950/40 p-6 text-center text-xs leading-relaxed text-slate-400">
+          <p className="font-semibold text-slate-200">
+            Aucune erreur confirmée n&apos;est remontée pour le moment
+          </p>
+          <p className="mt-1">
+            Les observations de qualité, risques à vérifier et hypothèses de l&apos;IA ne sont
+            pas classées comme des erreurs confirmées sans vérification.
+          </p>
+        </div>
+      )}
+
+      {/* Piste d'explication IA pour une erreur signalée par l'utilisateur */}
+      {afficherDiagnosticIa && diagnosticErreur && (
+        <article className="space-y-3 rounded-2xl border border-cyan-500/35 border-l-4 border-l-cyan-400 bg-slate-950/65 p-5">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h4 className="text-sm font-bold text-slate-100">
+                Piste d&apos;explication proposée par l&apos;IA
+              </h4>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Concernant : <span className="font-mono text-slate-300">{diagnosticErreur.message}</span>
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${STYLES_GRAVITE.moyenne.classe}`}>
+                Gravité moyenne
+              </span>
+              <span className="rounded-full border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-0.5 text-[10px] font-medium text-cyan-300">
+                Suggestion IA · À confirmer
+              </span>
+            </div>
+          </div>
+
+          <div className="text-xs leading-relaxed">{renderMarkdown(diagnosticErreur.texte)}</div>
+
+          <p className="rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2 text-[11px] text-slate-400">
+            <strong className="text-slate-300">Pourquoi cette prudence ?</strong> Cette
+            analyse s&apos;appuie sur la lecture du code autour du message que tu as fourni.
+            Pense à tester la correction proposée pour confirmer qu&apos;elle résout le problème.
+          </p>
+
+          {diagnosticErreur.sources.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 border-t border-slate-800 pt-3">
+              <span className="text-[11px] text-slate-400">Fichiers concernés :</span>
+              {diagnosticErreur.sources.map((s, idx) => (
+                <button
+                  key={`${s.file}-${s.start_line}-${idx}`}
+                  type="button"
+                  onClick={() => onOuvrirSource({ ...s, outil: "analyser_erreur" })}
+                  className="rounded-lg border border-slate-700/70 bg-slate-900 px-2.5 py-1 font-mono text-[11px] text-cyan-300 transition hover:border-cyan-400"
+                >
+                  {s.file}:{s.start_line}
+                  {s.end_line !== s.start_line ? `-${s.end_line}` : ""}
+                </button>
+              ))}
+            </div>
+          )}
+        </article>
+      )}
+
+      {/* Liste des observations issues du diagnostic */}
+      {totalElements === 0 && !chargementQualite && !chargementErreur ? (
+        <div className="rounded-2xl border border-dashed border-slate-700/70 bg-slate-950/40 p-8 text-center text-xs text-slate-400">
+          {scoreQualite !== null ? (
+            <>
+              <p className="font-semibold text-emerald-300">
+                Aucun point bloquant ni avertissement relevé
+              </p>
+              <p className="mt-1">
+                Le diagnostic de <code className="font-mono text-slate-300">{cibleQualite ?? "ce projet"}</code>{" "}
+                obtient un indice de santé de <strong>{scoreQualite}/100</strong>.
+              </p>
+            </>
+          ) : (
+            <p>
+              Lance un diagnostic ci-dessus pour obtenir un rapport clair sur la qualité
+              du code, les risques potentiels et les améliorations possibles.
+            </p>
+          )}
+        </div>
+      ) : (
+        filtreType !== "erreur" &&
+        problemesFiltres.length === 0 &&
+        !afficherDiagnosticIa && (
+          <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-6 text-center text-xs text-slate-400">
+            Aucun élément ne correspond aux filtres choisis.
+          </div>
+        )
+      )}
+
+      {problemesFiltres.length > 0 && (
+        <div className="space-y-3">
+          {problemesFiltres.map((item) => {
+            const cat = metaCategorie(item.type);
+            const grav = STYLES_GRAVITE[item.gravite];
+
+            return (
+              <article
+                key={item.id}
+                className={`space-y-3 rounded-2xl border bg-slate-950/60 p-4 ${cat.accentCard}`}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 space-y-0.5">
+                    <h4 className="text-sm font-semibold text-slate-100">
+                      {item.titre}
+                    </h4>
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOuvrirSource({
+                            file: item.fichier,
+                            start_line: item.ligneDebut ?? 1,
+                            end_line: item.ligneFin ?? item.ligneDebut ?? 1,
+                            outil: item.sourceOutil,
+                          })
+                        }
+                        className="font-mono text-cyan-300 hover:underline"
+                      >
+                        {item.fichier}
+                      </button>
+                      {item.ligneDebut !== undefined && (
+                        <span className="rounded-md border border-slate-700/70 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                          Ligne {item.ligneDebut}
+                          {item.ligneFin && item.ligneFin !== item.ligneDebut
+                            ? ` à ${item.ligneFin}`
+                            : ""}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${grav.classe}`}>
+                      Gravité {grav.label.toLowerCase()}
+                    </span>
+                    <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${cat.badgeClass}`}>
+                      {cat.labelCourt}
+                    </span>
+                    {!item.verifie && (
+                      <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-400">
+                        À vérifier
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <p className="text-xs leading-relaxed text-slate-200">
+                  {item.description}
+                </p>
+
+                {item.explication && (
+                  <div className="rounded-xl border border-slate-800 bg-slate-900/55 px-3 py-2 text-[11px] leading-relaxed text-slate-300">
+                    <strong className="text-slate-100">Pourquoi c&apos;est important :</strong>{" "}
+                    {item.explication}
+                  </div>
+                )}
+
+                {item.correction && (
+                  <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs leading-relaxed text-emerald-300">
+                    <strong>Correction proposée :</strong> {item.correction}
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Section secondaire repliable réservée aux utilisateurs avancés */}
+      <details className="rounded-2xl border border-slate-800 bg-slate-950/45 px-4 py-3 text-xs text-slate-400">
+        <summary className="cursor-pointer select-none font-medium text-slate-300 transition hover:text-cyan-300">
+          Détails techniques
+        </summary>
+        <div className="mt-3 space-y-2 border-t border-slate-800 pt-3 text-[11px] leading-relaxed">
+          <p>
+            <strong className="text-slate-300">Outils backend utilisés :</strong>{" "}
+            <code className="font-mono text-cyan-300">analyser_qualite</code>{" "}
+            (vérifications statiques internes sur les 20 plus gros fichiers ou sur le
+            fichier sélectionné) et{" "}
+            <code className="font-mono text-cyan-300">analyser_erreur</code> (recherche
+            contextuelle + hypothèse IA).
+          </p>
+          <p>
+            <strong className="text-slate-300">Périmètre actuel :</strong> aucun
+            compilateur ni linter externe n&apos;est exécuté côté serveur. C&apos;est pour
+            cette raison que les observations de qualité et les pistes IA ne sont jamais
+            converties automatiquement en erreurs confirmées.
+          </p>
+          {cibleQualite && (
+            <p>
+              <strong className="text-slate-300">Dernière cible analysée :</strong>{" "}
+              <code className="font-mono text-slate-200">{cibleQualite}</code>
+              {scoreQualite !== null && (
+                <span> — indice brut : {scoreQualite}/100 ({problemes.length} point(s) relevé(s))</span>
+              )}
+            </p>
+          )}
+        </div>
+      </details>
     </div>
   );
 }

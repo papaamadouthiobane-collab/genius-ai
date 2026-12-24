@@ -274,3 +274,162 @@ def suggerer_tests(repo_id: str, fichier_cible: str) -> dict:
         "zones_a_tester": zones_a_tester,
         "suggestions": suggestions[:12],
     }
+
+
+SOURCE_EXTENSIONS_PROJET: tuple[str, ...] = (
+    ".py",
+    ".php",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".mjs",
+    ".cjs",
+)
+
+EXCLUDED_DIRS_PROJET: set[str] = {
+    *IGNORED_DIRS,
+    ".next",
+    "dist",
+    "build",
+    "storage",
+    "bootstrap",
+    "config",
+    "public",
+}
+
+
+# Détection complémentaire des fonctions JS/TS modernes (export function / const fn = (...) =>)
+REGEX_FONCTION_JS_EXPORT = re.compile(
+    r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("
+)
+REGEX_FONCTION_ARROW = re.compile(
+    r"^\s*(?:export\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s+)?(?:\(|[A-Za-z_][A-Za-z0-9_]*\s*=>)"
+)
+
+
+def _extraire_methodes_projet(chemin_cible: Path) -> list[tuple[str, int]]:
+    """Extrait les fonctions Python/PHP/JS classiques et fonctions fléchées ES modules."""
+    methodes = _extraire_methodes(chemin_cible)
+    if not chemin_cible.is_file() or not chemin_cible.suffix.lower() in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}:
+        return methodes
+
+    try:
+        lignes = chemin_cible.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return methodes
+
+    vus = {nom for nom, _ in methodes}
+    for numero_ligne, ligne in enumerate(lignes, start=1):
+        match = REGEX_FONCTION_JS_EXPORT.match(ligne) or REGEX_FONCTION_ARROW.match(ligne)
+        if not match:
+            continue
+        nom = match.group(1)
+        if nom.startswith("__") or nom in vus:
+            continue
+        vus.add(nom)
+        methodes.append((nom, numero_ligne))
+
+    methodes.sort(key=lambda item: item[1])
+    return methodes
+
+
+def suggerer_tests_projet(repo_id: str, max_fichiers: int = 40) -> dict:
+    """Analyse l'ensemble d'un dépôt pour retourner un plan de tests global réel.
+
+    Args:
+        repo_id: Identifiant du dépôt indexé.
+        max_fichiers: Nombre maximal de fichiers source inspectés (40 par défaut).
+
+    Returns:
+        Dictionnaire de la forme :
+        {
+            "tests_existants": list[str],
+            "zones_a_tester": [
+                {"file": str, "start_line": int, "end_line": int, "raison": str}
+            ],
+            "suggestions_globales": list[str],
+            "nb_fichiers_analyses": int,
+        }
+    """
+    racine_demo = _resoudre_dossier_repo(repo_id)
+    tests_existants = _lister_tests_existants(racine_demo)
+
+    if not racine_demo.is_dir():
+        return {
+            "tests_existants": [],
+            "zones_a_tester": [],
+            "suggestions_globales": [],
+            "nb_fichiers_analyses": 0,
+        }
+
+    fichiers_source: list[tuple[Path, str]] = []
+    for current_dir, dirnames, filenames in os.walk(racine_demo):
+        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS_PROJET)
+
+        for filename in sorted(filenames):
+            lower = filename.lower()
+            if lower.endswith(IGNORED_EXTENSIONS) or not lower.endswith(SOURCE_EXTENSIONS_PROJET):
+                continue
+            if lower.endswith(".blade.php"):
+                continue
+
+            full_path = Path(current_dir) / filename
+            rel_path = full_path.relative_to(racine_demo).as_posix()
+            if _est_fichier_test(rel_path):
+                continue
+            fichiers_source.append((full_path, rel_path))
+
+    # Priorise les contrôleurs, services, modèles et fichiers applicatifs
+    def _priorite(item: tuple[Path, str]) -> tuple[int, str]:
+        rel_lower = item[1].lower()
+        if "controller" in rel_lower or "service" in rel_lower or "api" in rel_lower:
+            return (0, rel_lower)
+        if "model" in rel_lower or "request" in rel_lower or "middleware" in rel_lower:
+            return (1, rel_lower)
+        return (2, rel_lower)
+
+    fichiers_source.sort(key=_priorite)
+    a_analyser = fichiers_source[:max_fichiers]
+
+    zones_a_tester: list[dict] = []
+    suggestions_globales: list[str] = []
+    stems_tests = [Path(t).stem.lower() for t in tests_existants]
+
+    def ajouter_suggestion(texte: str) -> None:
+        if texte and texte not in suggestions_globales:
+            suggestions_globales.append(texte)
+
+    for full_path, rel_path in a_analyser:
+        methodes = _extraire_methodes_projet(full_path)
+        stem = Path(rel_path).stem.lower()
+        a_test_dedie = any(stem and stem in st for st in stems_tests)
+
+        for nom_methode, ligne in methodes[:4]:
+            zones_a_tester.append(
+                {
+                    "file": rel_path,
+                    "start_line": ligne,
+                    "end_line": ligne,
+                    "raison": f"Méthode '{nom_methode}()' détectée dans '{rel_path}'",
+                }
+            )
+            for sug in _generer_suggestions_methode(nom_methode):
+                ajouter_suggestion(f"{rel_path} : {sug}")
+
+        if methodes and not a_test_dedie:
+            ajouter_suggestion(
+                f"Créer un fichier de test dédié pour '{rel_path}' (aucun test correspondant détecté)."
+            )
+
+    if not tests_existants and a_analyser:
+        ajouter_suggestion(
+            "Mettre en place une suite de tests automatisés pour ce projet (aucun fichier de test détecté)."
+        )
+
+    return {
+        "tests_existants": tests_existants,
+        "zones_a_tester": zones_a_tester[:30],
+        "suggestions_globales": suggestions_globales[:25],
+        "nb_fichiers_analyses": len(a_analyser),
+    }

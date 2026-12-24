@@ -328,11 +328,40 @@ def init_db() -> None:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS test_runs (
+                    id TEXT PRIMARY KEY,
+                    repo_id TEXT NOT NULL,
+                    owner_id TEXT NOT NULL DEFAULT 'default',
+                    job_id TEXT,
+                    status TEXT NOT NULL,
+                    sandbox_mode TEXT,
+                    runner TEXT,
+                    docker_image TEXT,
+                    command_json TEXT,
+                    exit_code INTEGER,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    discovered INTEGER,
+                    passed INTEGER NOT NULL DEFAULT 0,
+                    failed INTEGER NOT NULL DEFAULT 0,
+                    skipped INTEGER NOT NULL DEFAULT 0,
+                    errors INTEGER NOT NULL DEFAULT 0,
+                    stdout TEXT NOT NULL DEFAULT '',
+                    stderr TEXT NOT NULL DEFAULT '',
+                    error_message TEXT,
+                    inspection_json TEXT,
+                    execution_json TEXT,
+                    ai_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (repo_id) REFERENCES projects(repo_id) ON DELETE CASCADE
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_projects_owner ON projects(owner_id, updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_conv_repo ON conversations(repo_id, created_at ASC);
                 CREATE INDEX IF NOT EXISTS idx_analyses_repo ON analyses(repo_id, analysis_type, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_jobs_repo_status ON jobs(repo_id, status);
                 CREATE INDEX IF NOT EXISTS idx_jobs_req_key ON jobs(request_key, status);
+                CREATE INDEX IF NOT EXISTS idx_test_runs_repo ON test_runs(repo_id, created_at DESC);
                 """
             )
 
@@ -359,6 +388,14 @@ def init_db() -> None:
                 conn.execute(
                     """
                     UPDATE analyses
+                    SET status = 'interrupted', error_message = ?, updated_at = ?
+                    WHERE status IN ('pending', 'running')
+                    """,
+                    (interrupted_msg, now),
+                )
+                conn.execute(
+                    """
+                    UPDATE test_runs
                     SET status = 'interrupted', error_message = ?, updated_at = ?
                     WHERE status IN ('pending', 'running')
                     """,
@@ -930,3 +967,178 @@ def list_active_jobs(repo_id: str, owner_id: str = DEFAULT_OWNER_ID) -> list[dic
             (repo_id, owner),
         ).fetchall()
         return [_serialize_job(r) for r in rows]
+
+
+# --- Sessions d'exécution réelle des tests (test_runs) ---
+
+def _serialize_test_run(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": str(row["id"]),
+        "repo_id": str(row["repo_id"]),
+        "owner_id": str(row["owner_id"]),
+        "job_id": row["job_id"],
+        "status": str(row["status"]),
+        "sandbox_mode": row["sandbox_mode"],
+        "runner": row["runner"],
+        "docker_image": row["docker_image"],
+        "command": _safe_json_loads(row["command_json"], []),
+        "exit_code": row["exit_code"],
+        "duration_ms": int(row["duration_ms"] or 0),
+        "discovered": row["discovered"],
+        "passed": int(row["passed"] or 0),
+        "failed": int(row["failed"] or 0),
+        "skipped": int(row["skipped"] or 0),
+        "errors": int(row["errors"] or 0),
+        "stdout": str(row["stdout"] or ""),
+        "stderr": str(row["stderr"] or ""),
+        "error_message": row["error_message"],
+        "inspection": _safe_json_loads(row["inspection_json"], None),
+        "execution": _safe_json_loads(row["execution_json"], None),
+        "ai_interpretation": _safe_json_loads(row["ai_json"], None),
+        "created_at": str(row["created_at"]),
+        "updated_at": str(row["updated_at"]),
+    }
+
+
+def create_test_run(
+    *,
+    repo_id: str,
+    owner_id: str = DEFAULT_OWNER_ID,
+    job_id: str | None = None,
+    runner: str | None = None,
+    status: str = "pending",
+) -> dict[str, Any]:
+    ensure_project_exists(repo_id, owner_id=owner_id)
+    run_id = f"run_{uuid.uuid4().hex[:16]}"
+    now = utc_now_iso()
+    with _DB_LOCK, _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO test_runs (
+                id, repo_id, owner_id, job_id, status, runner, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (run_id, repo_id, normalize_owner_id(owner_id), job_id, status, runner, now, now),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM test_runs WHERE id = ?", (run_id,)).fetchone()
+        return _serialize_test_run(row)
+
+
+def update_test_run(
+    run_id: str,
+    *,
+    status: str,
+    sandbox_mode: str | None = None,
+    runner: str | None = None,
+    docker_image: str | None = None,
+    command: list[str] | None = None,
+    exit_code: int | None = None,
+    duration_ms: int | None = None,
+    discovered: int | None = None,
+    passed: int | None = None,
+    failed: int | None = None,
+    skipped: int | None = None,
+    errors: int | None = None,
+    stdout: str | None = None,
+    stderr: str | None = None,
+    error_message: str | None = None,
+    inspection: dict[str, Any] | None = None,
+    execution: dict[str, Any] | None = None,
+    ai_interpretation: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    init_db()
+    now = utc_now_iso()
+    with _DB_LOCK, _connect() as conn:
+        existing = conn.execute("SELECT * FROM test_runs WHERE id = ?", (run_id,)).fetchone()
+        if not existing:
+            return None
+        conn.execute(
+            """
+            UPDATE test_runs
+            SET status = ?,
+                sandbox_mode = ?,
+                runner = ?,
+                docker_image = ?,
+                command_json = ?,
+                exit_code = ?,
+                duration_ms = ?,
+                discovered = ?,
+                passed = ?,
+                failed = ?,
+                skipped = ?,
+                errors = ?,
+                stdout = ?,
+                stderr = ?,
+                error_message = ?,
+                inspection_json = ?,
+                execution_json = ?,
+                ai_json = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                status,
+                existing["sandbox_mode"] if sandbox_mode is None else sandbox_mode,
+                existing["runner"] if runner is None else runner,
+                existing["docker_image"] if docker_image is None else docker_image,
+                existing["command_json"]
+                if command is None
+                else json.dumps(command, ensure_ascii=False),
+                existing["exit_code"] if exit_code is None else exit_code,
+                existing["duration_ms"] if duration_ms is None else duration_ms,
+                existing["discovered"] if discovered is None else discovered,
+                existing["passed"] if passed is None else passed,
+                existing["failed"] if failed is None else failed,
+                existing["skipped"] if skipped is None else skipped,
+                existing["errors"] if errors is None else errors,
+                existing["stdout"] if stdout is None else stdout,
+                existing["stderr"] if stderr is None else stderr,
+                error_message,
+                existing["inspection_json"]
+                if inspection is None
+                else json.dumps(inspection, ensure_ascii=False),
+                existing["execution_json"]
+                if execution is None
+                else json.dumps(execution, ensure_ascii=False),
+                existing["ai_json"]
+                if ai_interpretation is None
+                else json.dumps(ai_interpretation, ensure_ascii=False),
+                now,
+                run_id,
+            ),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM test_runs WHERE id = ?", (run_id,)).fetchone()
+        return _serialize_test_run(row) if row else None
+
+
+def get_test_run(run_id: str, owner_id: str = DEFAULT_OWNER_ID) -> dict[str, Any] | None:
+    init_db()
+    owner = normalize_owner_id(owner_id)
+    with _DB_LOCK, _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM test_runs WHERE id = ? AND owner_id = ?",
+            (run_id, owner),
+        ).fetchone()
+        return _serialize_test_run(row) if row else None
+
+
+def list_test_runs(
+    repo_id: str,
+    owner_id: str = DEFAULT_OWNER_ID,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    init_db()
+    owner = normalize_owner_id(owner_id)
+    with _DB_LOCK, _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM test_runs
+            WHERE repo_id = ? AND owner_id = ?
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (repo_id, owner, max(1, min(int(limit), 100))),
+        ).fetchall()
+        return [_serialize_test_run(r) for r in rows]

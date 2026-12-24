@@ -16,11 +16,11 @@
   --gold-glow: rgb(229 185 92 / 0.22);
   --gold-hairline: linear-gradient(90deg, transparent, rgb(229 185 92 / 0.65), transparent);
 
-  /* Barres de défilement — mode sombre */
+  /* Barres de défilement — mode sombre (ultra discrètes, 4px) */
   --scrollbar-track: transparent;
-  --scrollbar-thumb: rgb(34 211 238 / 0.48);
-  --scrollbar-thumb-hover: rgb(103 232 249 / 0.82);
-  --scrollbar-thumb-active: rgb(34 211 238 / 0.95);
+  --scrollbar-thumb: rgb(32 76 89 / 0.28);
+  --scrollbar-thumb-hover: rgb(52 104 120 / 0.55);
+  --scrollbar-thumb-active: rgb(64 122 140 / 0.68);
   --scrollbar-corner: transparent;
 }
 
@@ -39,11 +39,11 @@ html[data-theme="light"] {
   --gold-glow: rgb(180 130 36 / 0.16);
   --gold-hairline: linear-gradient(90deg, transparent, rgb(168 121 32 / 0.55), transparent);
 
-  /* Barres de défilement — mode clair (bleu cyan adouci) */
+  /* Barres de défilement — mode clair (ultra discrètes, 4px) */
   --scrollbar-track: transparent;
-  --scrollbar-thumb: rgb(14 116 144 / 0.36);
-  --scrollbar-thumb-hover: rgb(14 116 144 / 0.64);
-  --scrollbar-thumb-active: rgb(14 116 144 / 0.82);
+  --scrollbar-thumb: rgb(45 92 106 / 0.22);
+  --scrollbar-thumb-hover: rgb(45 92 106 / 0.44);
+  --scrollbar-thumb-active: rgb(45 92 106 / 0.58);
   --scrollbar-corner: transparent;
 
   /* Surfaces douces et chaudes (aucun blanc pur éblouissant) */
@@ -193,17 +193,20 @@ body {
 
 /* Chrome, Edge et navigateurs basés sur Chromium / WebKit */
 *::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 4px;
+  height: 4px;
 }
 
 *::-webkit-scrollbar-track {
   background: var(--scrollbar-track);
+  border: none;
   border-radius: 9999px;
 }
 
 *::-webkit-scrollbar-thumb {
   background-color: var(--scrollbar-thumb);
+  border: none;
+  box-shadow: none;
   border-radius: 9999px;
   transition: background-color 220ms ease;
 }
