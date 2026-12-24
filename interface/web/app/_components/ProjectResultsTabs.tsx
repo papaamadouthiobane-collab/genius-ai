@@ -12,8 +12,10 @@ import {
   ResultatImpactParse,
   ResultatTestsParse,
   Source,
+  TestRunResult,
   TreeResponse,
   calculerLangages,
+  construireResultatTestsDepuisApi,
   detecterFrameworksDansManifestes,
   parserReponseImpact,
   parserReponseQualite,
@@ -94,6 +96,8 @@ export function ProjectResultsTabs({
   // États locaux pour l'exécution en cours + erreurs par type d'analyse
   const [jobsEnCours, setJobsEnCours] = useState<Partial<Record<AnalysisKind, string>>>({});
   const [erreursParType, setErreursParType] = useState<Partial<Record<AnalysisKind, string>>>({});
+  const [suggestionTestsEnCours, setSuggestionTestsEnCours] = useState(false);
+  const [executionTestsEnCours, setExecutionTestsEnCours] = useState(false);
   const pollingTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   // Derive automatiquement le dernier résultat persisté pour chaque onglet
@@ -147,12 +151,41 @@ export function ProjectResultsTabs({
   const testsEntry = latestByType.tests;
   const resultatTests: ResultatTestsParse | null = useMemo(() => {
     if (!testsEntry || testsEntry.status !== "completed") return null;
+    const resObj = testsEntry.result;
+    if (
+      resObj &&
+      typeof resObj === "object" &&
+      ("suggestions_globales" in resObj || "zones_a_tester" in resObj || "tests_existants" in resObj)
+    ) {
+      return construireResultatTestsDepuisApi(
+        resObj,
+        testsEntry.sources ?? [],
+        testsEntry.target ?? ""
+      );
+    }
     return parserReponseTests(
       testsEntry.response_text,
       testsEntry.sources ?? [],
       testsEntry.target ?? ""
     );
   }, [testsEntry]);
+
+  const testsRunEntry = latestByType.tests_run;
+  const executionTests: TestRunResult | null = useMemo(() => {
+    if (!testsRunEntry || testsRunEntry.status !== "completed") return null;
+    const res = testsRunEntry.result;
+    if (!res || typeof res !== "object") return null;
+    return {
+      commande: String(res.commande ?? ""),
+      statut: (res.statut === "reussi" || res.statut === "echoue" || res.statut === "non_supporte"
+        ? res.statut
+        : "non_supporte"),
+      sortie: String(res.sortie ?? testsRunEntry.response_text ?? ""),
+      nb_reussis: Number(res.nb_reussis ?? 0),
+      nb_echoues: Number(res.nb_echoues ?? 0),
+      duree_ms: Number(res.duree_ms ?? 0),
+    };
+  }, [testsRunEntry]);
 
   // Nettoie tous les timers de polling au démontage
   useEffect(() => {
@@ -390,11 +423,84 @@ export function ProjectResultsTabs({
     }
   };
 
+  // Lance POST /repo/{repo_id}/tests/suggest (projet entier ou fichier précis)
+  const lancerSuggestionTests = async (fichierCible?: string) => {
+    setSuggestionTestsEnCours(true);
+    setErreursParType((prev) => ({ ...prev, tests: undefined }));
+    try {
+      const qs = fichierCible
+        ? `?file=${encodeURIComponent(fichierCible)}`
+        : "";
+      const res = await fetch(`${apiUrl}/repo/${depot.repo_id}/tests/suggest${qs}`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        let message = `Erreur serveur (${res.status}).`;
+        try {
+          const data = (await res.json()) as { detail?: string };
+          if (data.detail) message = data.detail;
+        } catch {
+          // Conserve le message par défaut
+        }
+        throw new Error(message);
+      }
+      const data = (await res.json()) as { analysis?: PersistedAnalysis };
+      if (data.analysis) {
+        onAnalysesUpdated([data.analysis, ...analysesPersistees]);
+      }
+    } catch (err) {
+      setErreursParType((prev) => ({
+        ...prev,
+        tests:
+          err instanceof Error
+            ? err.message
+            : "Impossible de suggérer des tests.",
+      }));
+    } finally {
+      setSuggestionTestsEnCours(false);
+    }
+  };
+
+  // Lance POST /repo/{repo_id}/tests/run et persiste le résultat en SQLite
+  const lancerExecutionTests = async () => {
+    setExecutionTestsEnCours(true);
+    setErreursParType((prev) => ({ ...prev, tests_run: undefined }));
+    try {
+      const res = await fetch(`${apiUrl}/repo/${depot.repo_id}/tests/run`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        let message = `Erreur serveur (${res.status}).`;
+        try {
+          const data = (await res.json()) as { detail?: string };
+          if (data.detail) message = data.detail;
+        } catch {
+          // Conserve le message par défaut
+        }
+        throw new Error(message);
+      }
+      const data = (await res.json()) as { analysis?: PersistedAnalysis };
+      if (data.analysis) {
+        onAnalysesUpdated([data.analysis, ...analysesPersistees]);
+      }
+    } catch (err) {
+      setErreursParType((prev) => ({
+        ...prev,
+        tests_run:
+          err instanceof Error
+            ? err.message
+            : "Impossible d'exécuter les tests.",
+      }));
+    } finally {
+      setExecutionTestsEnCours(false);
+    }
+  };
+
   const chargementResume = Boolean(jobsEnCours.overview_summary);
   const chargementQualite = Boolean(jobsEnCours.quality);
   const chargementErreur = Boolean(jobsEnCours.error);
   const chargementImpact = Boolean(jobsEnCours.impact);
-  const chargementTests = Boolean(jobsEnCours.tests);
+  const chargementTests = Boolean(jobsEnCours.tests) || suggestionTestsEnCours;
 
   const erreurResume =
     erreursParType.overview_summary ??
@@ -420,6 +526,11 @@ export function ProjectResultsTabs({
     erreursParType.tests ??
     (testsEntry?.status === "failed" || testsEntry?.status === "interrupted"
       ? testsEntry.error_message
+      : null);
+  const erreurExecutionTests =
+    erreursParType.tests_run ??
+    (testsRunEntry?.status === "failed" || testsRunEntry?.status === "interrupted"
+      ? testsRunEntry.error_message
       : null);
 
   return (
@@ -606,11 +717,14 @@ export function ProjectResultsTabs({
           <SuggestedTestsTab
             fichiers={fichiers}
             resultat={resultatTests}
+            execution={executionTests}
             chargement={chargementTests}
+            executionEnCours={executionTestsEnCours}
             erreur={erreurTests}
-            onLancerTests={(cible) =>
-              void lancerAnalyseAsync("tests", { target: cible })
-            }
+            erreurExecution={erreurExecutionTests}
+            onLancerTestsProjet={() => void lancerSuggestionTests()}
+            onLancerTestsFichier={(cible) => void lancerSuggestionTests(cible)}
+            onExecuterTests={() => void lancerExecutionTests()}
             onOuvrirSource={onOuvrirSource}
           />
         </div>
