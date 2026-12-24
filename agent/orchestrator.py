@@ -65,10 +65,10 @@ Règles strictes :
 4. Réponds en français, de manière claire et structurée."""
 
 # Motifs de détection d'intention (appliqués sur texte normalisé sans accents et en minuscules)
-REGEX_INTENTION_TEST = re.compile(r"\b(test\w*|verifi\w*)\b")
+REGEX_INTENTION_TEST = re.compile(r"\btest\w*\b")
 REGEX_INTENTION_ERREUR = re.compile(r"\b(erreur\w*|bug\w*|exception\w*|crash\w*)\b")
 REGEX_INTENTION_QUALITE = re.compile(r"\b(qualite\w*|propre\w*|dette\w*|smell\w*)\b")
-REGEX_INTENTION_IMPACT = re.compile(r"\b(impact\w*|affecte\w*|consequence\w*|modifi\w*)\b")
+REGEX_INTENTION_IMPACT = re.compile(r"\b(impact\w*|affecte\w*|consequence\w*)\b|\bsi (je|on|nous) modifi\w*")
 REGEX_INTENTION_EXPLAIN = re.compile(r"\b(fonction\b|fonctions\b|methode\w*|comment fonctionne)\b")
 
 # Motifs d'extraction d'un chemin ou nom de classe dans la question
