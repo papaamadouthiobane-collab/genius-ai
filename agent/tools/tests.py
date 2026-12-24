@@ -14,6 +14,22 @@ DOSSIER_DEMO_REPO = Path("demo-repo")
 # Nombre d'extraits liés récupérés via la recherche sémantique
 NB_EXTRAITS_LIES = 5
 
+# Extensions de code source inspectées lors de la suggestion globale de tests
+SOURCE_EXTENSIONS: tuple[str, ...] = (
+    ".php",
+    ".py",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".mjs",
+    ".cjs",
+    ".java",
+)
+
+# Nombre maximal de fichiers sources analysés pour le plan global
+NB_MAX_FICHIERS_PROJET = 40
+
 # Dossiers ignorés lors du parcours du dépôt
 IGNORED_DIRS: set[str] = {
     "node_modules",
@@ -276,6 +292,7 @@ def suggerer_tests(repo_id: str, fichier_cible: str) -> dict:
     }
 
 
+<<<<<<< HEAD
 SOURCE_EXTENSIONS_PROJET: tuple[str, ...] = (
     ".py",
     ".php",
@@ -340,15 +357,30 @@ def suggerer_tests_projet(repo_id: str, max_fichiers: int = 40) -> dict:
     Args:
         repo_id: Identifiant du dépôt indexé.
         max_fichiers: Nombre maximal de fichiers source inspectés (40 par défaut).
+=======
+def suggerer_tests_projet(repo_id: str) -> dict:
+    """Parcourt tout le dépôt pour générer un plan de tests global en français.
+
+    Args:
+        repo_id: Identifiant du dépôt (résout `demo-repo-{repo_id}/` ou `demo-repo/`).
+>>>>>>> 3ef4e5b972c1fbc5377cca1ff0c3a39442fee7be
 
     Returns:
         Dictionnaire de la forme :
         {
+<<<<<<< HEAD
             "tests_existants": list[str],
             "zones_a_tester": [
                 {"file": str, "start_line": int, "end_line": int, "raison": str}
             ],
             "suggestions_globales": list[str],
+=======
+            "tests_existants": [str],
+            "zones_a_tester": [
+                {"file": str, "start_line": int, "end_line": int, "raison": str}
+            ],
+            "suggestions_globales": [str],
+>>>>>>> 3ef4e5b972c1fbc5377cca1ff0c3a39442fee7be
             "nb_fichiers_analyses": int,
         }
     """
@@ -357,6 +389,7 @@ def suggerer_tests_projet(repo_id: str, max_fichiers: int = 40) -> dict:
 
     if not racine_demo.is_dir():
         return {
+<<<<<<< HEAD
             "tests_existants": [],
             "zones_a_tester": [],
             "suggestions_globales": [],
@@ -374,10 +407,30 @@ def suggerer_tests_projet(repo_id: str, max_fichiers: int = 40) -> dict:
             if lower.endswith(".blade.php"):
                 continue
 
+=======
+            "tests_existants": tests_existants,
+            "zones_a_tester": [],
+            "suggestions_globales": [
+                "Dossier source introuvable pour ce dépôt : impossible de générer un plan global."
+            ],
+            "nb_fichiers_analyses": 0,
+        }
+
+    # Collecte les fichiers sources (hors dossiers ignorés et hors tests existants)
+    fichiers_sources: list[tuple[Path, str]] = []
+    for current_dir, dirnames, filenames in os.walk(racine_demo):
+        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+        for filename in sorted(filenames):
+            if filename.lower().endswith(IGNORED_EXTENSIONS):
+                continue
+            if not filename.lower().endswith(SOURCE_EXTENSIONS):
+                continue
+>>>>>>> 3ef4e5b972c1fbc5377cca1ff0c3a39442fee7be
             full_path = Path(current_dir) / filename
             rel_path = full_path.relative_to(racine_demo).as_posix()
             if _est_fichier_test(rel_path):
                 continue
+<<<<<<< HEAD
             fichiers_source.append((full_path, rel_path))
 
     # Priorise les contrôleurs, services, modèles et fichiers applicatifs
@@ -404,6 +457,25 @@ def suggerer_tests_projet(repo_id: str, max_fichiers: int = 40) -> dict:
         methodes = _extraire_methodes_projet(full_path)
         stem = Path(rel_path).stem.lower()
         a_test_dedie = any(stem and stem in st for st in stems_tests)
+=======
+            fichiers_sources.append((full_path, rel_path))
+
+    fichiers_sources.sort(key=lambda item: item[1])
+    fichiers_analyses = fichiers_sources[:NB_MAX_FICHIERS_PROJET]
+
+    zones_a_tester: list[dict] = []
+    suggestions_globales: list[str] = []
+    stems_tests = {Path(t).stem.lower() for t in tests_existants}
+
+    def ajouter_suggestion(texte: str) -> None:
+        if texte not in suggestions_globales:
+            suggestions_globales.append(texte)
+
+    for full_path, rel_path in fichiers_analyses:
+        methodes = _extraire_methodes(full_path)
+        stem = Path(rel_path).stem.lower()
+        a_un_test = any(stem in test_stem for test_stem in stems_tests) if stem else False
+>>>>>>> 3ef4e5b972c1fbc5377cca1ff0c3a39442fee7be
 
         for nom_methode, ligne in methodes[:4]:
             zones_a_tester.append(
@@ -414,22 +486,40 @@ def suggerer_tests_projet(repo_id: str, max_fichiers: int = 40) -> dict:
                     "raison": f"Méthode '{nom_methode}()' détectée dans '{rel_path}'",
                 }
             )
+<<<<<<< HEAD
             for sug in _generer_suggestions_methode(nom_methode):
                 ajouter_suggestion(f"{rel_path} : {sug}")
 
         if methodes and not a_test_dedie:
+=======
+            for item in _generer_suggestions_methode(nom_methode):
+                ajouter_suggestion(item)
+
+        if methodes and not a_un_test and len(suggestions_globales) < 25:
+>>>>>>> 3ef4e5b972c1fbc5377cca1ff0c3a39442fee7be
             ajouter_suggestion(
                 f"Créer un fichier de test dédié pour '{rel_path}' (aucun test correspondant détecté)."
             )
 
+<<<<<<< HEAD
     if not tests_existants and a_analyser:
         ajouter_suggestion(
             "Mettre en place une suite de tests automatisés pour ce projet (aucun fichier de test détecté)."
+=======
+    if not tests_existants:
+        ajouter_suggestion(
+            "Mettre en place une suite de tests de base pour le projet (aucun fichier de test existant détecté)."
+>>>>>>> 3ef4e5b972c1fbc5377cca1ff0c3a39442fee7be
         )
 
     return {
         "tests_existants": tests_existants,
         "zones_a_tester": zones_a_tester[:30],
+<<<<<<< HEAD
         "suggestions_globales": suggestions_globales[:25],
         "nb_fichiers_analyses": len(a_analyser),
+=======
+        "suggestions_globales": suggestions_globales[:20],
+        "nb_fichiers_analyses": len(fichiers_analyses),
+>>>>>>> 3ef4e5b972c1fbc5377cca1ff0c3a39442fee7be
     }

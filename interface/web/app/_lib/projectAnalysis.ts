@@ -50,17 +50,26 @@ export interface DepotInfo {
 export interface PersistedAnalysis {
   id: string;
   repo_id: string;
-  analysis_type: "overview_summary" | "quality" | "error" | "impact" | "tests";
+  analysis_type: "overview_summary" | "quality" | "error" | "impact" | "tests" | "tests_run";
   target: string | null;
   question: string | null;
   response_text: string;
   sources: Source[];
-  result: { outil?: string; reponse?: string; sources?: Source[] } | null;
+  result: Record<string, unknown> | null;
   job_id: string | null;
   status: "pending" | "running" | "completed" | "failed" | "interrupted";
   error_message: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface TestRunResult {
+  commande: string;
+  statut: "reussi" | "echoue" | "non_supporte";
+  sortie: string;
+  nb_reussis: number;
+  nb_echoues: number;
+  duree_ms: number;
 }
 
 export interface PersistedJob {
@@ -195,6 +204,7 @@ export interface ResultatTestsParse {
   scenarios: TestScenarioItem[];
   texteBrut: string;
   sources: Source[];
+  nbFichiersAnalyses?: number;
 }
 
 export interface PlanTestsProjetResponse {
@@ -899,5 +909,80 @@ export function parserReponseTests(
     scenarios,
     texteBrut: reponse,
     sources,
+  };
+}
+
+// Convertit une réponse JSON structurée de POST /repo/{repo_id}/tests/suggest en ResultatTestsParse
+export function construireResultatTestsDepuisApi(
+  result: Record<string, unknown>,
+  sources: Source[],
+  cibleFallback = ""
+): ResultatTestsParse {
+  const fichierCible =
+    typeof result.fichier_cible === "string" && result.fichier_cible
+      ? result.fichier_cible
+      : cibleFallback;
+
+  const testsExistants = Array.isArray(result.tests_existants)
+    ? result.tests_existants.map((t) => String(t))
+    : [];
+
+  const zones: ZoneATester[] = Array.isArray(result.zones_a_tester)
+    ? result.zones_a_tester
+        .filter((z): z is Record<string, unknown> => Boolean(z && typeof z === "object"))
+        .map((z) => ({
+          file: String(z.file ?? ""),
+          start_line: Number(z.start_line ?? 1),
+          end_line: Number(z.end_line ?? z.start_line ?? 1),
+          raison: String(z.raison ?? ""),
+        }))
+        .filter((z) => Boolean(z.file))
+    : [];
+
+  const suggestionsBrutes = Array.isArray(result.suggestions_globales)
+    ? result.suggestions_globales
+    : Array.isArray(result.suggestions)
+      ? result.suggestions
+      : [];
+
+  const scenarios: TestScenarioItem[] = suggestionsBrutes.map((item, idx) => {
+    const desc = String(item);
+    const lower = desc.toLowerCase();
+    const typeCas: TestScenarioItem["typeCas"] =
+      lower.includes("invalide") ||
+      lower.includes("introuvable") ||
+      lower.includes("inexistante") ||
+      lower.includes("erreur") ||
+      lower.includes("404") ||
+      lower.includes("rejet")
+        ? "echec"
+        : lower.includes("validation")
+          ? "validation"
+          : lower.includes("valide") || lower.includes("nominal")
+            ? "nominal"
+            : "general";
+
+    return {
+      id: `tst-api-${idx}-${fichierCible || "projet"}`,
+      description: desc,
+      typeCas,
+      statut: "suggere",
+      fichierCible,
+    };
+  });
+
+  const nbFichiersAnalyses =
+    typeof result.nb_fichiers_analyses === "number"
+      ? result.nb_fichiers_analyses
+      : undefined;
+
+  return {
+    fichierCible,
+    testsExistants,
+    zones,
+    scenarios,
+    texteBrut: "",
+    sources,
+    nbFichiersAnalyses,
   };
 }
