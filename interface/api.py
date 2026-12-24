@@ -1,24 +1,28 @@
-"""API FastAPI faisant le pont entre l'agent GENIUS AI et l'interface Next.js."""
+"""API FastAPI faisant le pont entre l'agent GENIUS AI, la persistance SQLite et l'interface Next.js."""
 
 from __future__ import annotations
 
 import io
 import json
 import os
+import re
 import shutil
+import threading
 import time
 import zipfile
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 from agent.orchestrator import repondre
 from indexer.indexer import index_repo
+from interface import storage
 
 # Charge les variables d'environnement depuis .env (notamment GROQ_API_KEY)
 load_dotenv()
@@ -33,16 +37,27 @@ DOSSIER_DEMO_REPO = Path("demo-repo")
 # Taille maximale autorisée pour l'upload d'une archive ZIP (50 Mo)
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
+ALLOWED_ANALYSIS_TYPES = {"overview_summary", "quality", "error", "impact", "tests"}
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Initialise la base SQLite et marque les éventuels jobs interrompus au démarrage."""
+    storage.init_db()
+    yield
+
+
 # Initialisation de l'application FastAPI
 app = FastAPI(
     title="GENIUS AI API",
-    description="API de pont entre l'agent IA GENIUS AI et l'interface Next.js.",
+    description="API persistante entre l'agent IA GENIUS AI et l'interface Next.js.",
+    lifespan=lifespan,
 )
 
 # Autorise les requêtes cross-origin depuis le frontend Next.js local
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -50,11 +65,199 @@ app.add_middleware(
 
 
 class ChatRequest(BaseModel):
-    """Corps de requête JSON pour l'endpoint POST /chat."""
+    """Corps de requête JSON pour POST /chat et POST /chat/async."""
 
-    # Champs optionnels ici pour renvoyer un HTTP 400 explicite (au lieu de 422) si absents ou vides
     repo_id: str | None = None
     question: str | None = None
+
+
+class RenameRepoRequest(BaseModel):
+    """Corps de requête pour renommer un projet persisté."""
+
+    name: str
+
+
+class AnalysisRequest(BaseModel):
+    """Corps de requête pour lancer une analyse persistée en arrière-plan."""
+
+    analysis_type: str
+    target: str | None = None
+    question: str | None = None
+
+
+class RestoreConversationRequest(BaseModel):
+    """Corps de requête pour restaurer une conversation supprimée (action Annuler)."""
+
+    id: str
+    question: str
+    reponse: str = ""
+    sources: list[dict[str, Any]] = []
+    outil: str | None = None
+    status: str = "completed"
+    error_message: str | None = None
+    created_at: str | None = None
+
+
+def _normalize_sources(raw_sources: Any) -> list[dict[str, Any]]:
+    sources_brutes = raw_sources or []
+    return [
+        {
+            "file": str(src.get("file", "")),
+            "start_line": int(src.get("start_line", 0)),
+            "end_line": int(src.get("end_line", 0)),
+        }
+        for src in sources_brutes
+        if isinstance(src, dict)
+    ]
+
+
+def _build_analysis_prompt(analysis_type: str, target: str | None, question: str | None) -> str:
+    """Construit une formulation fiable alignée sur les regex de orchestrator.py."""
+    if question and question.strip():
+        return question.strip()
+    cible = (target or "").strip()
+    if analysis_type == "overview_summary":
+        return "Résume la structure et l'architecture générale de ce projet à partir du code disponible."
+    if analysis_type == "quality":
+        return (
+            f"Analyse la qualité du code dans {cible}"
+            if cible
+            else "Analyse la qualité globale et la dette du code de ce dépôt"
+        )
+    if analysis_type == "error":
+        return f"Erreur : {cible}"
+    if analysis_type == "impact":
+        return f"Quel est l'impact si je modifie {cible} ?"
+    if analysis_type == "tests":
+        return f"Suggère des tests pour {cible}"
+    return cible
+
+
+def _run_chat_worker(
+    job_id: str,
+    conversation_id: str,
+    repo_id: str,
+    question: str,
+    owner_id: str,
+) -> None:
+    """Exécute un appel agent en arrière-plan et persiste le résultat dans SQLite."""
+    storage.update_job(job_id, status="running", progress_step="Analyse en cours…")
+    storage.update_conversation(conversation_id, status="running")
+
+    try:
+        resultat = repondre(repo_id, question)
+        if not isinstance(resultat, dict):
+            raise RuntimeError("Réponse invalide retournée par l'agent.")
+
+        reponse_txt = str(resultat.get("reponse", ""))
+        sources = _normalize_sources(resultat.get("sources"))
+        outil = str(resultat.get("outil", "chercher_code"))
+
+        conv = storage.update_conversation(
+            conversation_id,
+            status="completed",
+            reponse=reponse_txt,
+            sources=sources,
+            outil=outil,
+            error_message=None,
+        )
+        storage.update_job(
+            job_id,
+            status="completed",
+            progress_step="Terminé",
+            result={
+                "conversation_id": conversation_id,
+                "conversation": conv,
+                "reponse": reponse_txt,
+                "sources": sources,
+                "outil": outil,
+            },
+            error_message=None,
+        )
+    except Exception as exc:
+        err_msg = f"Erreur lors de l'exécution de l'agent : {exc}"
+        storage.update_conversation(
+            conversation_id,
+            status="failed",
+            error_message=err_msg,
+        )
+        storage.update_job(
+            job_id,
+            status="failed",
+            progress_step="Échec",
+            error_message=err_msg,
+        )
+
+
+def _run_analysis_worker(
+    job_id: str,
+    analysis_id: str,
+    repo_id: str,
+    analysis_type: str,
+    prompt: str,
+) -> None:
+    """Exécute une analyse d'onglet en arrière-plan et persiste le résultat structuré."""
+    storage.update_job(job_id, status="running", progress_step="Analyse en cours…")
+    storage.update_analysis(analysis_id, status="running")
+
+    try:
+        resultat = repondre(repo_id, prompt)
+        if not isinstance(resultat, dict):
+            raise RuntimeError("Réponse invalide retournée par l'agent.")
+
+        reponse_txt = str(resultat.get("reponse", ""))
+        sources = _normalize_sources(resultat.get("sources"))
+        outil = str(resultat.get("outil", "chercher_code"))
+
+        analysis = storage.update_analysis(
+            analysis_id,
+            status="completed",
+            response_text=reponse_txt,
+            sources=sources,
+            result={"outil": outil, "reponse": reponse_txt, "sources": sources},
+            error_message=None,
+        )
+        storage.update_job(
+            job_id,
+            status="completed",
+            progress_step="Terminé",
+            result={
+                "analysis_id": analysis_id,
+                "analysis": analysis,
+                "analysis_type": analysis_type,
+            },
+            error_message=None,
+        )
+    except Exception as exc:
+        err_msg = f"Erreur lors de l'analyse ({analysis_type}) : {exc}"
+        storage.update_analysis(analysis_id, status="failed", error_message=err_msg)
+        storage.update_job(
+            job_id,
+            status="failed",
+            progress_step="Échec",
+            error_message=err_msg,
+        )
+
+
+def _assert_repo_accessible(repo_id: str, owner: str) -> None:
+    """Valide l'identifiant du dépôt et bloque l'accès aux projets d'un autre propriétaire."""
+    if not repo_id or not storage.REGEX_REPO_ID.fullmatch(repo_id):
+        raise HTTPException(status_code=400, detail="Identifiant de dépôt invalide.")
+    if owner != storage.DEFAULT_OWNER_ID and not storage.get_project(repo_id, owner_id=owner):
+        if storage.get_project(repo_id, owner_id=storage.DEFAULT_OWNER_ID):
+            raise HTTPException(status_code=403, detail="Accès refusé à ce projet.")
+
+
+def _read_tree_json(repo_id: str) -> dict[str, Any] | None:
+    racine_index = DOSSIER_INDEX.resolve()
+    chemin_tree = (DOSSIER_INDEX / f"{repo_id}_tree.json").resolve()
+    if chemin_tree.parent != racine_index or not chemin_tree.is_file():
+        return None
+    try:
+        with open(chemin_tree, "r", encoding="utf-8") as fichier:
+            return json.load(fichier)
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
 @app.get("/health")
@@ -63,9 +266,109 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/repos")
+def list_repos(x_owner_id: str | None = Header(default=None)) -> dict[str, Any]:
+    """Retourne tous les projets persistés côté serveur pour cet espace utilisateur."""
+    owner = storage.normalize_owner_id(x_owner_id)
+    projects = storage.list_projects(owner_id=owner)
+    return {"projects": projects, "count": len(projects)}
+
+
+@app.get("/repo/{repo_id}")
+def get_repo_state(
+    repo_id: str,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Restaure l'état complet persisté d'un projet (métadonnées, arbre, analyses, conversations, jobs actifs)."""
+    if not repo_id or not storage.REGEX_REPO_ID.fullmatch(repo_id):
+        raise HTTPException(status_code=400, detail="Identifiant de dépôt invalide.")
+
+    owner = storage.normalize_owner_id(x_owner_id)
+    project = storage.get_project(repo_id, owner_id=owner)
+    if not project:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Projet '{repo_id}' introuvable sur le serveur.",
+        )
+
+    tree = _read_tree_json(repo_id)
+    conversations = storage.list_conversations(repo_id, owner_id=owner)
+    analyses = storage.list_analyses(repo_id, owner_id=owner)
+    active_jobs = storage.list_active_jobs(repo_id, owner_id=owner)
+
+    return {
+        "project": project,
+        "tree": tree,
+        "conversations": conversations,
+        "analyses": analyses,
+        "active_jobs": active_jobs,
+    }
+
+
+@app.patch("/repo/{repo_id}")
+def rename_repo(
+    repo_id: str,
+    payload: RenameRepoRequest,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Renomme un projet persisté côté serveur."""
+    if not repo_id or not storage.REGEX_REPO_ID.fullmatch(repo_id):
+        raise HTTPException(status_code=400, detail="Identifiant de dépôt invalide.")
+
+    clean_name = payload.name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Le nom du projet ne peut pas être vide.")
+
+    owner = storage.normalize_owner_id(x_owner_id)
+    updated = storage.rename_project(repo_id, clean_name, owner_id=owner)
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"Projet '{repo_id}' introuvable.")
+    return {"project": updated}
+
+
+@app.delete("/repo/{repo_id}")
+def delete_repo(
+    repo_id: str,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Supprime un projet persisté et ses données associées (sans jamais supprimer demo-repo)."""
+    if not repo_id or not storage.REGEX_REPO_ID.fullmatch(repo_id):
+        raise HTTPException(status_code=400, detail="Identifiant de dépôt invalide.")
+
+    owner = storage.normalize_owner_id(x_owner_id)
+    deleted = storage.delete_project(repo_id, owner_id=owner)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Projet '{repo_id}' introuvable.")
+
+    # Nettoie les fichiers disque uniquement pour un dépôt uploadé (préserve toujours demo-repo)
+    if repo_id.startswith("repo_"):
+        dossier_upload = Path(f"demo-repo-{repo_id}").resolve()
+        racine_courante = Path(".").resolve()
+        if dossier_upload.is_dir() and dossier_upload.parent == racine_courante:
+            shutil.rmtree(dossier_upload, ignore_errors=True)
+
+        zip_archive = storage.DOSSIER_UPLOADS / f"{repo_id}.zip"
+        if zip_archive.is_file():
+            zip_archive.unlink(missing_ok=True)
+
+        tree_file = DOSSIER_INDEX / f"{repo_id}_tree.json"
+        if tree_file.is_file():
+            tree_file.unlink(missing_ok=True)
+
+        index_dir = (DOSSIER_INDEX / repo_id).resolve()
+        if index_dir.is_dir() and index_dir.parent == DOSSIER_INDEX.resolve():
+            shutil.rmtree(index_dir, ignore_errors=True)
+
+    return {"deleted": True, "repo_id": repo_id, "project": deleted}
+
+
 @app.post("/repo/upload")
-async def upload_repo(file: UploadFile = File(...)) -> dict[str, Any]:
-    """Reçoit une archive ZIP, l'extrait dans demo-repo-{repo_id}/ et l'indexe."""
+async def upload_repo(
+    file: UploadFile = File(...),
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Reçoit une archive ZIP, la sauvegarde, l'extrait, l'indexe et persiste le projet en SQLite."""
+    owner = storage.normalize_owner_id(x_owner_id)
     contenu = await file.read(MAX_UPLOAD_BYTES + 1)
     if len(contenu) > MAX_UPLOAD_BYTES:
         raise HTTPException(
@@ -85,7 +388,38 @@ async def upload_repo(file: UploadFile = File(...)) -> dict[str, Any]:
         repo_id = f"repo_{int(time.time() * 1000)}"
         dossier_extraction = Path(f"demo-repo-{repo_id}").resolve()
 
+    nom_zip = (file.filename or f"{repo_id}.zip").strip()
+    nom_projet = re.sub(r"\.zip$", "", nom_zip, flags=re.IGNORECASE) or repo_id
+
+    storage.DOSSIER_UPLOADS.mkdir(parents=True, exist_ok=True)
+    chemin_archive = (storage.DOSSIER_UPLOADS / f"{repo_id}.zip").resolve()
+
+    job = storage.create_job(
+        repo_id=repo_id,
+        job_type="upload_index",
+        owner_id=owner,
+        status="running",
+        progress_step="Extraction de l'archive…",
+        payload={"zip_filename": nom_zip, "zip_size": len(contenu)},
+    )
+
+    storage.upsert_project(
+        repo_id=repo_id,
+        owner_id=owner,
+        name=nom_zip,
+        zip_filename=nom_zip,
+        zip_path=str(chemin_archive),
+        repo_path=str(dossier_extraction),
+        zip_size=len(contenu),
+        nb_fichiers=0,
+        nb_chunks=0,
+        index_status="indexing",
+    )
+
     try:
+        # Sauvegarde durable de l'archive ZIP côté serveur (jamais en localStorage)
+        chemin_archive.write_bytes(contenu)
+
         dossier_extraction.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(io.BytesIO(contenu)) as archive:
             # Vérifie chaque entrée pour empêcher toute traversée de répertoire (Zip Slip)
@@ -97,41 +431,93 @@ async def upload_repo(file: UploadFile = File(...)) -> dict[str, Any]:
                         detail="Archive ZIP invalide (chemin hors du dossier cible).",
                     )
             archive.extractall(dossier_extraction)
-    except HTTPException:
+    except HTTPException as exc:
         shutil.rmtree(dossier_extraction, ignore_errors=True)
+        chemin_archive.unlink(missing_ok=True)
+        storage.upsert_project(
+            repo_id=repo_id,
+            owner_id=owner,
+            name=nom_projet,
+            index_status="failed",
+            index_error=str(exc.detail),
+        )
+        storage.update_job(job["id"], status="failed", error_message=str(exc.detail))
         raise
     except (zipfile.BadZipFile, OSError) as exc:
         shutil.rmtree(dossier_extraction, ignore_errors=True)
-        raise HTTPException(
-            status_code=400,
-            detail=f"Impossible d'extraire l'archive ZIP : {exc}",
-        ) from exc
+        chemin_archive.unlink(missing_ok=True)
+        detail = f"Impossible d'extraire l'archive ZIP : {exc}"
+        storage.upsert_project(
+            repo_id=repo_id,
+            owner_id=owner,
+            name=nom_projet,
+            index_status="failed",
+            index_error=detail,
+        )
+        storage.update_job(job["id"], status="failed", error_message=detail)
+        raise HTTPException(status_code=400, detail=detail) from exc
+
+    storage.update_job(job["id"], status="running", progress_step="Indexation vectorielle…")
 
     try:
         tree = index_repo(str(dossier_extraction), repo_id)
     except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Erreur lors de l'indexation du dépôt : {exc}",
-        ) from exc
+        detail = f"Erreur lors de l'indexation du dépôt : {exc}"
+        storage.upsert_project(
+            repo_id=repo_id,
+            owner_id=owner,
+            name=nom_zip,
+            zip_filename=nom_zip,
+            zip_path=str(chemin_archive),
+            repo_path=str(dossier_extraction),
+            zip_size=len(contenu),
+            index_status="failed",
+            index_error=detail,
+        )
+        storage.update_job(job["id"], status="failed", error_message=detail)
+        raise HTTPException(status_code=500, detail=detail) from exc
+
+    nb_fichiers = len(tree["files"])
+    nb_chunks = int(tree["nb_chunks"])
+
+    project = storage.upsert_project(
+        repo_id=repo_id,
+        owner_id=owner,
+        name=nom_zip,
+        zip_filename=nom_zip,
+        zip_path=str(chemin_archive),
+        repo_path=str(dossier_extraction),
+        zip_size=len(contenu),
+        nb_fichiers=nb_fichiers,
+        nb_chunks=nb_chunks,
+        index_status="indexed",
+        index_error=None,
+    )
+    storage.update_job(
+        job["id"],
+        status="completed",
+        progress_step="Terminé",
+        result={"repo_id": repo_id, "nb_fichiers": nb_fichiers, "nb_chunks": nb_chunks},
+    )
 
     return {
         "repo_id": repo_id,
-        "nb_fichiers": len(tree["files"]),
-        "nb_chunks": tree["nb_chunks"],
+        "nb_fichiers": nb_fichiers,
+        "nb_chunks": nb_chunks,
+        "project": project,
+        "job_id": job["id"],
     }
 
 
 @app.get("/repo/{repo_id}/tree")
-def get_repo_tree(repo_id: str) -> dict[str, Any]:
+def get_repo_tree(
+    repo_id: str,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
     """Retourne le contenu JSON de indexes/{repo_id}_tree.json."""
-    if not repo_id or not repo_id.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Le paramètre 'repo_id' est obligatoire.",
-        )
+    owner = storage.normalize_owner_id(x_owner_id)
+    _assert_repo_accessible(repo_id, owner)
 
-    # Protection contre les traversées de répertoire via repo_id
     racine_index = DOSSIER_INDEX.resolve()
     chemin_tree = (DOSSIER_INDEX / f"{repo_id}_tree.json").resolve()
     if chemin_tree.parent != racine_index:
@@ -164,8 +550,12 @@ def get_repo_tree(repo_id: str) -> dict[str, Any]:
 
 
 @app.post("/chat")
-def chat(payload: ChatRequest) -> dict[str, Any]:
-    """Transmet la question à l'orchestrateur et retourne sa réponse avec les sources."""
+def chat(
+    payload: ChatRequest,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Transmet la question à l'orchestrateur, persiste l'échange et retourne la réponse."""
+    owner = storage.normalize_owner_id(x_owner_id)
     repo_id = (payload.repo_id or "").strip()
     question = (payload.question or "").strip()
 
@@ -175,45 +565,281 @@ def chat(payload: ChatRequest) -> dict[str, Any]:
             detail="Les champs 'repo_id' et 'question' sont obligatoires et non vides.",
         )
 
+    _assert_repo_accessible(repo_id, owner)
+
+    conv = storage.create_conversation(
+        repo_id=repo_id,
+        question=question,
+        owner_id=owner,
+        status="running",
+    )
+
     try:
         resultat = repondre(repo_id, question)
     except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Erreur lors de l'exécution de l'agent : {exc}",
-        ) from exc
+        err_msg = f"Erreur lors de l'exécution de l'agent : {exc}"
+        storage.update_conversation(conv["id"], status="failed", error_message=err_msg)
+        raise HTTPException(status_code=500, detail=err_msg) from exc
 
     if not isinstance(resultat, dict):
-        raise HTTPException(
-            status_code=500,
-            detail="Réponse invalide retournée par l'agent.",
-        )
+        err_msg = "Réponse invalide retournée par l'agent."
+        storage.update_conversation(conv["id"], status="failed", error_message=err_msg)
+        raise HTTPException(status_code=500, detail=err_msg)
 
-    # Formate chaque source selon le contrat attendu par le frontend
-    sources_brutes = resultat.get("sources") or []
-    sources: list[dict[str, Any]] = [
-        {
-            "file": str(src.get("file", "")),
-            "start_line": int(src.get("start_line", 0)),
-            "end_line": int(src.get("end_line", 0)),
-        }
-        for src in sources_brutes
-        if isinstance(src, dict)
-    ]
+    sources = _normalize_sources(resultat.get("sources"))
+    reponse_txt = str(resultat.get("reponse", ""))
+    outil = str(resultat.get("outil", "chercher_code"))
+
+    storage.update_conversation(
+        conv["id"],
+        status="completed",
+        reponse=reponse_txt,
+        sources=sources,
+        outil=outil,
+    )
 
     return {
-        "reponse": str(resultat.get("reponse", "")),
+        "conversation_id": conv["id"],
+        "reponse": reponse_txt,
         "sources": sources,
-        "outil": str(resultat.get("outil", "chercher_code")),
+        "outil": outil,
     }
+
+
+@app.post("/chat/async")
+def chat_async(
+    payload: ChatRequest,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Démarre une question en arrière-plan persistée (avec déduplication des jobs actifs)."""
+    owner = storage.normalize_owner_id(x_owner_id)
+    repo_id = (payload.repo_id or "").strip()
+    question = (payload.question or "").strip()
+
+    if not repo_id or not question:
+        raise HTTPException(
+            status_code=400,
+            detail="Les champs 'repo_id' et 'question' sont obligatoires et non vides.",
+        )
+
+    _assert_repo_accessible(repo_id, owner)
+
+    storage.ensure_project_exists(repo_id, owner_id=owner)
+
+    req_key = storage.compute_request_key(repo_id, "chat", question)
+    existing_job = storage.find_active_job_by_key(req_key, owner_id=owner)
+    if existing_job:
+        payload_job = existing_job.get("payload") or {}
+        return {
+            "job_id": existing_job["id"],
+            "conversation_id": payload_job.get("conversation_id"),
+            "status": existing_job["status"],
+            "deduplicated": True,
+        }
+
+    job = storage.create_job(
+        repo_id=repo_id,
+        job_type="chat",
+        owner_id=owner,
+        request_key=req_key,
+        status="pending",
+        progress_step="En attente…",
+        payload={"question": question},
+    )
+    conv = storage.create_conversation(
+        repo_id=repo_id,
+        question=question,
+        owner_id=owner,
+        status="pending",
+        job_id=job["id"],
+    )
+    # Met à jour le payload du job pour lier conversation_id (utile après actualisation)
+    storage.update_job(
+        job["id"],
+        status="pending",
+        progress_step="En attente…",
+        payload={"question": question, "conversation_id": conv["id"]},
+    )
+
+    thread = threading.Thread(
+        target=_run_chat_worker,
+        args=(job["id"], conv["id"], repo_id, question, owner),
+        daemon=True,
+    )
+    thread.start()
+
+    return {
+        "job_id": job["id"],
+        "conversation_id": conv["id"],
+        "conversation": conv,
+        "status": "pending",
+        "deduplicated": False,
+    }
+
+
+@app.post("/repo/{repo_id}/analyses/async")
+def start_analysis_async(
+    repo_id: str,
+    payload: AnalysisRequest,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Lance une analyse d'onglet persistée en arrière-plan (avec déduplication)."""
+    if not repo_id or not storage.REGEX_REPO_ID.fullmatch(repo_id):
+        raise HTTPException(status_code=400, detail="Identifiant de dépôt invalide.")
+
+    analysis_type = payload.analysis_type.strip()
+    if analysis_type not in ALLOWED_ANALYSIS_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Type d'analyse invalide. Valeurs autorisées : {', '.join(sorted(ALLOWED_ANALYSIS_TYPES))}.",
+        )
+
+    owner = storage.normalize_owner_id(x_owner_id)
+    storage.ensure_project_exists(repo_id, owner_id=owner)
+
+    target = (payload.target or "").strip() or None
+    prompt = _build_analysis_prompt(analysis_type, target, payload.question)
+    if not prompt:
+        raise HTTPException(status_code=400, detail="Cible ou question d'analyse manquante.")
+
+    req_key = storage.compute_request_key(repo_id, f"analysis:{analysis_type}", prompt)
+    existing_job = storage.find_active_job_by_key(req_key, owner_id=owner)
+    if existing_job:
+        payload_job = existing_job.get("payload") or {}
+        return {
+            "job_id": existing_job["id"],
+            "analysis_id": payload_job.get("analysis_id"),
+            "analysis_type": analysis_type,
+            "status": existing_job["status"],
+            "deduplicated": True,
+        }
+
+    job = storage.create_job(
+        repo_id=repo_id,
+        job_type="analysis",
+        owner_id=owner,
+        request_key=req_key,
+        status="pending",
+        progress_step="En attente…",
+        payload={"analysis_type": analysis_type, "target": target, "question": prompt},
+    )
+    analysis = storage.create_analysis(
+        repo_id=repo_id,
+        analysis_type=analysis_type,
+        owner_id=owner,
+        target=target,
+        question=prompt,
+        job_id=job["id"],
+        status="pending",
+    )
+    storage.update_job(
+        job["id"],
+        status="pending",
+        progress_step="En attente…",
+        payload={
+            "analysis_type": analysis_type,
+            "target": target,
+            "question": prompt,
+            "analysis_id": analysis["id"],
+        },
+    )
+
+    thread = threading.Thread(
+        target=_run_analysis_worker,
+        args=(job["id"], analysis["id"], repo_id, analysis_type, prompt),
+        daemon=True,
+    )
+    thread.start()
+
+    return {
+        "job_id": job["id"],
+        "analysis_id": analysis["id"],
+        "analysis": analysis,
+        "analysis_type": analysis_type,
+        "status": "pending",
+        "deduplicated": False,
+    }
+
+
+@app.get("/jobs/{job_id}")
+def get_job_status(
+    job_id: str,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Retourne l'état persisté d'un job (pending, running, completed, failed, interrupted)."""
+    owner = storage.normalize_owner_id(x_owner_id)
+    job = storage.get_job(job_id, owner_id=owner)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Traitement '{job_id}' introuvable.")
+    return {"job": job}
+
+
+@app.delete("/repo/{repo_id}/conversations")
+def clear_repo_conversations(
+    repo_id: str,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Supprime toutes les conversations d'un projet côté serveur."""
+    if not repo_id or not storage.REGEX_REPO_ID.fullmatch(repo_id):
+        raise HTTPException(status_code=400, detail="Identifiant de dépôt invalide.")
+    owner = storage.normalize_owner_id(x_owner_id)
+    deleted_count = storage.clear_conversations(repo_id, owner_id=owner)
+    return {"deleted_count": deleted_count, "repo_id": repo_id}
+
+
+@app.delete("/repo/{repo_id}/conversations/{conversation_id}")
+def delete_single_conversation(
+    repo_id: str,
+    conversation_id: str,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Supprime un seul échange de conversation côté serveur."""
+    owner = storage.normalize_owner_id(x_owner_id)
+    deleted = storage.delete_conversation(repo_id, conversation_id, owner_id=owner)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Conversation introuvable.")
+    return {"deleted": True, "conversation": deleted}
+
+
+@app.post("/repo/{repo_id}/conversations/restore")
+def restore_conversation(
+    repo_id: str,
+    payload: RestoreConversationRequest,
+    x_owner_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Restaure un échange récemment supprimé (action 'Annuler')."""
+    owner = storage.normalize_owner_id(x_owner_id)
+    _assert_repo_accessible(repo_id, owner)
+
+    conv = storage.create_conversation(
+        repo_id=repo_id,
+        conversation_id=payload.id,
+        question=payload.question,
+        owner_id=owner,
+        reponse=payload.reponse,
+        sources=payload.sources,
+        outil=payload.outil,
+        status=payload.status,
+        error_message=payload.error_message,
+        created_at=payload.created_at,
+    )
+    return {"restored": True, "conversation": conv}
 
 
 @app.get("/repo/{repo_id}/file", response_class=PlainTextResponse)
 def get_repo_file(
     repo_id: str,
     path: str = Query(..., description="Chemin relatif du fichier dans demo-repo/"),
+    x_owner_id: str | None = Header(default=None),
 ) -> PlainTextResponse:
     """Retourne le contenu texte du fichier demo-repo/{path}."""
+    if not repo_id or not storage.REGEX_REPO_ID.fullmatch(repo_id):
+        raise HTTPException(status_code=400, detail="Identifiant de dépôt invalide.")
+
+    owner = storage.normalize_owner_id(x_owner_id)
+    if owner != storage.DEFAULT_OWNER_ID:
+        if not storage.get_project(repo_id, owner_id=owner):
+            raise HTTPException(status_code=403, detail="Accès refusé à ce projet.")
     chemin_relatif = path.strip()
     if not chemin_relatif:
         raise HTTPException(
@@ -221,7 +847,6 @@ def get_repo_file(
             detail="Le paramètre 'path' est obligatoire.",
         )
 
-    # Utilise demo-repo-{repo_id}/ pour un dépôt uploadé, sinon demo-repo/ par défaut
     dossier_upload = Path(f"demo-repo-{repo_id}")
     racine_demo = (
         dossier_upload.resolve()

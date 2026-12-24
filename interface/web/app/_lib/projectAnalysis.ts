@@ -14,6 +14,22 @@ export interface TreeResponse {
   nb_chunks: number;
 }
 
+export type OngletId =
+  | "overview"
+  | "explorer"
+  | "analysis"
+  | "impact"
+  | "tests"
+  | "assistant";
+
+export interface ConsistencyInfo {
+  ok: boolean;
+  files_exist: boolean;
+  tree_exist: boolean;
+  index_dir_exist: boolean;
+  warnings: string[];
+}
+
 export interface DepotInfo {
   repo_id: string;
   nom: string;
@@ -21,6 +37,64 @@ export interface DepotInfo {
   nb_chunks?: number;
   taille_zip?: number;
   date: string;
+  updated_at?: string;
+  index_status?: string;
+  index_error?: string | null;
+  has_zip_archive?: boolean;
+  consistency?: ConsistencyInfo;
+  nb_conversations?: number;
+  nb_analyses?: number;
+  nb_active_jobs?: number;
+}
+
+export interface PersistedAnalysis {
+  id: string;
+  repo_id: string;
+  analysis_type: "overview_summary" | "quality" | "error" | "impact" | "tests";
+  target: string | null;
+  question: string | null;
+  response_text: string;
+  sources: Source[];
+  result: { outil?: string; reponse?: string; sources?: Source[] } | null;
+  job_id: string | null;
+  status: "pending" | "running" | "completed" | "failed" | "interrupted";
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PersistedJob {
+  id: string;
+  repo_id: string;
+  job_type: string;
+  status: "pending" | "running" | "completed" | "failed" | "interrupted";
+  progress_step: string | null;
+  payload: Record<string, unknown> | null;
+  result: Record<string, unknown> | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RepoStateResponse {
+  project: DepotInfo;
+  tree: TreeResponse | null;
+  conversations: Array<{
+    id: string;
+    repo_id: string;
+    titre: string;
+    question: string;
+    reponse: string;
+    sources: Source[];
+    outil: string | null;
+    status: string;
+    statut: StatutTraitement;
+    erreur?: string | null;
+    job_id?: string | null;
+    date: string;
+  }>;
+  analyses: PersistedAnalysis[];
+  active_jobs: PersistedJob[];
 }
 
 export type StatutTraitement = "reussi" | "en_cours" | "echoue";
@@ -34,7 +108,9 @@ export interface MessageConversation {
   outil: string | null;
   date: string;
   statut?: StatutTraitement;
-  erreur?: string;
+  status?: string;
+  job_id?: string | null;
+  erreur?: string | null;
 }
 
 export interface LangageStat {

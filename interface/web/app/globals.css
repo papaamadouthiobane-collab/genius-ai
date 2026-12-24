@@ -15,6 +15,13 @@
   --gold-border-strong: rgb(242 207 126 / 0.62);
   --gold-glow: rgb(229 185 92 / 0.22);
   --gold-hairline: linear-gradient(90deg, transparent, rgb(229 185 92 / 0.65), transparent);
+
+  /* Barres de défilement — mode sombre */
+  --scrollbar-track: transparent;
+  --scrollbar-thumb: rgb(34 211 238 / 0.48);
+  --scrollbar-thumb-hover: rgb(103 232 249 / 0.82);
+  --scrollbar-thumb-active: rgb(34 211 238 / 0.95);
+  --scrollbar-corner: transparent;
 }
 
 /* Mode clair : palette pierre chaude / parchemin doux (faible éblouissement) + or bronze */
@@ -31,6 +38,13 @@ html[data-theme="light"] {
   --gold-border-strong: rgb(154 109 26 / 0.6);
   --gold-glow: rgb(180 130 36 / 0.16);
   --gold-hairline: linear-gradient(90deg, transparent, rgb(168 121 32 / 0.55), transparent);
+
+  /* Barres de défilement — mode clair (bleu cyan adouci) */
+  --scrollbar-track: transparent;
+  --scrollbar-thumb: rgb(14 116 144 / 0.36);
+  --scrollbar-thumb-hover: rgb(14 116 144 / 0.64);
+  --scrollbar-thumb-active: rgb(14 116 144 / 0.82);
+  --scrollbar-corner: transparent;
 
   /* Surfaces douces et chaudes (aucun blanc pur éblouissant) */
   --color-slate-950: #e5e1d8;
@@ -163,4 +177,45 @@ body {
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
   transition: background-color 200ms ease, color 200ms ease;
+}
+
+/* =====================================================================
+   Barres de défilement personnalisées — Chrome, Edge & Firefox
+   ===================================================================== */
+
+/* Firefox : support standard (n'interfère pas avec ::-webkit-scrollbar dans Chromium) */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  }
+}
+
+/* Chrome, Edge et navigateurs basés sur Chromium / WebKit */
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track {
+  background: var(--scrollbar-track);
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 9999px;
+  transition: background-color 220ms ease;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+*::-webkit-scrollbar-thumb:active {
+  background-color: var(--scrollbar-thumb-active);
+}
+
+*::-webkit-scrollbar-corner {
+  background: var(--scrollbar-corner);
 }

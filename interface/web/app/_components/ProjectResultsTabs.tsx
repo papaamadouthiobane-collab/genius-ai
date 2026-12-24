@@ -1,10 +1,13 @@
 "use client";
 
-import { KeyboardEvent, ReactNode, useEffect, useMemo, useState } from "react";
+import { KeyboardEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DepotInfo,
   FrameworkDetecte,
   MessageConversation,
+  OngletId,
+  PersistedAnalysis,
+  PersistedJob,
   ProblemeCodeItem,
   ResultatImpactParse,
   ResultatTestsParse,
@@ -23,14 +26,6 @@ import { ImpactAnalysisTab } from "./tabs/ImpactAnalysisTab";
 import { SuggestedTestsTab } from "./tabs/SuggestedTestsTab";
 import { AssistantTab } from "./tabs/AssistantTab";
 
-type OngletId =
-  | "overview"
-  | "explorer"
-  | "analysis"
-  | "impact"
-  | "tests"
-  | "assistant";
-
 const ONGLETS: Array<{ id: OngletId; label: string; court: string }> = [
   { id: "overview", label: "Vue d'ensemble", court: "Vue" },
   { id: "explorer", label: "Explorateur de fichiers", court: "Fichiers" },
@@ -40,10 +35,15 @@ const ONGLETS: Array<{ id: OngletId; label: string; court: string }> = [
   { id: "assistant", label: "Assistant IA", court: "Assistant" },
 ];
 
-interface ChatApiResponse {
-  reponse: string;
-  sources: Source[];
-  outil?: string;
+type AnalysisKind = PersistedAnalysis["analysis_type"];
+
+interface StartAnalysisResponse {
+  job_id: string;
+  analysis_id?: string;
+  analysis?: PersistedAnalysis;
+  analysis_type: AnalysisKind;
+  status: string;
+  deduplicated?: boolean;
 }
 
 interface ProjectResultsTabsProps {
@@ -53,43 +53,17 @@ interface ProjectResultsTabsProps {
   chargementTree: boolean;
   erreurTree: string | null;
   conversation: MessageConversation[];
+  analysesPersistees: PersistedAnalysis[];
+  activeJobs: PersistedJob[];
+  ongletActif: OngletId;
+  onChangeOnglet: (onglet: OngletId) => void;
   chargementChatPrincipal: boolean;
   erreurChatPrincipal: string | null;
   onRechargerTree: () => void;
+  onAnalysesUpdated: (analyses: PersistedAnalysis[]) => void;
   onEnvoyerQuestionAssistant: (question: string) => Promise<void>;
   onOuvrirSource: (source: Source) => void;
   renderMarkdown: (texte: string) => ReactNode;
-}
-
-// Helper pour appeler POST /chat directement depuis les onglets spécialisés
-async function appelerChat(
-  apiUrl: string,
-  repoId: string,
-  question: string
-): Promise<ChatApiResponse> {
-  const res = await fetch(`${apiUrl}/chat`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ repo_id: repoId, question }),
-  });
-
-  if (!res.ok) {
-    let message = `Erreur serveur (${res.status}).`;
-    try {
-      const data = (await res.json()) as { detail?: string };
-      if (data.detail) message = data.detail;
-    } catch {
-      // Garde le message par défaut
-    }
-    throw new Error(message);
-  }
-
-  const data = (await res.json()) as ChatApiResponse;
-  return {
-    reponse: data.reponse ?? "",
-    sources: Array.isArray(data.sources) ? data.sources : [],
-    outil: data.outil,
-  };
 }
 
 export function ProjectResultsTabs({
@@ -99,52 +73,235 @@ export function ProjectResultsTabs({
   chargementTree,
   erreurTree,
   conversation,
+  analysesPersistees,
+  activeJobs,
+  ongletActif,
+  onChangeOnglet,
   chargementChatPrincipal,
   erreurChatPrincipal,
   onRechargerTree,
+  onAnalysesUpdated,
   onEnvoyerQuestionAssistant,
   onOuvrirSource,
   renderMarkdown,
 }: ProjectResultsTabsProps) {
-  const [ongletActif, setOngletActif] = useState<OngletId>("overview");
-
-  // État par dépôt afin de préserver les résultats lors du changement d'onglet
   const [manifestes, setManifestes] = useState<{
     repoId: string;
     frameworks: FrameworkDetecte[];
   }>({ repoId: "", frameworks: [] });
   const [chargementManifestes, setChargementManifestes] = useState(false);
 
-  const [resumeIa, setResumeIa] = useState<string | null>(null);
-  const [chargementResume, setChargementResume] = useState(false);
-  const [erreurResume, setErreurResume] = useState<string | null>(null);
+  // États locaux pour l'exécution en cours + erreurs par type d'analyse
+  const [jobsEnCours, setJobsEnCours] = useState<Partial<Record<AnalysisKind, string>>>({});
+  const [erreursParType, setErreursParType] = useState<Partial<Record<AnalysisKind, string>>>({});
+  const pollingTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
-  const [scoreQualite, setScoreQualite] = useState<number | null>(null);
-  const [cibleQualite, setCibleQualite] = useState<string | null>(null);
-  const [problemes, setProblemes] = useState<ProblemeCodeItem[]>([]);
-  const [chargementQualite, setChargementQualite] = useState(false);
-  const [erreurQualite, setErreurQualite] = useState<string | null>(null);
+  // Derive automatiquement le dernier résultat persisté pour chaque onglet
+  const latestByType = useMemo(() => {
+    const map: Partial<Record<AnalysisKind, PersistedAnalysis>> = {};
+    for (const item of analysesPersistees) {
+      const existing = map[item.analysis_type];
+      if (!existing) {
+        map[item.analysis_type] = item;
+      } else if (
+        existing.status !== "completed" &&
+        item.status === "completed"
+      ) {
+        map[item.analysis_type] = item;
+      }
+    }
+    return map;
+  }, [analysesPersistees]);
 
-  const [diagnosticErreur, setDiagnosticErreur] = useState<{
-    texte: string;
-    sources: Source[];
-    message: string;
-  } | null>(null);
-  const [chargementErreur, setChargementErreur] = useState(false);
-  const [erreurDiagnostic, setErreurDiagnostic] = useState<string | null>(null);
+  const resumeEntry = latestByType.overview_summary;
+  const resumeIa = resumeEntry?.status === "completed" ? resumeEntry.response_text : null;
 
-  const [resultatImpact, setResultatImpact] = useState<ResultatImpactParse | null>(null);
-  const [chargementImpact, setChargementImpact] = useState(false);
-  const [erreurImpact, setErreurImpact] = useState<string | null>(null);
+  const qualiteEntry = latestByType.quality;
+  const parsedQualite = useMemo(() => {
+    if (!qualiteEntry || qualiteEntry.status !== "completed") {
+      return { score: null, cible: null, items: [] as ProblemeCodeItem[] };
+    }
+    return parserReponseQualite(qualiteEntry.response_text, qualiteEntry.sources ?? []);
+  }, [qualiteEntry]);
 
-  const [resultatTests, setResultatTests] = useState<ResultatTestsParse | null>(null);
-  const [chargementTests, setChargementTests] = useState(false);
-  const [erreurTests, setErreurTests] = useState<string | null>(null);
+  const errorEntry = latestByType.error;
+  const diagnosticErreur = useMemo(() => {
+    if (!errorEntry || errorEntry.status !== "completed") return null;
+    return {
+      texte: errorEntry.response_text,
+      sources: errorEntry.sources ?? [],
+      message: errorEntry.target ?? errorEntry.question ?? "",
+    };
+  }, [errorEntry]);
+
+  const impactEntry = latestByType.impact;
+  const resultatImpact: ResultatImpactParse | null = useMemo(() => {
+    if (!impactEntry || impactEntry.status !== "completed") return null;
+    return parserReponseImpact(
+      impactEntry.response_text,
+      impactEntry.sources ?? [],
+      impactEntry.target ?? ""
+    );
+  }, [impactEntry]);
+
+  const testsEntry = latestByType.tests;
+  const resultatTests: ResultatTestsParse | null = useMemo(() => {
+    if (!testsEntry || testsEntry.status !== "completed") return null;
+    return parserReponseTests(
+      testsEntry.response_text,
+      testsEntry.sources ?? [],
+      testsEntry.target ?? ""
+    );
+  }, [testsEntry]);
+
+  // Nettoie tous les timers de polling au démontage
+  useEffect(() => {
+    const timers = pollingTimersRef.current;
+    return () => {
+      for (const t of timers.values()) {
+        clearTimeout(t);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  // Poll un job d'analyse asynchrone jusqu'à sa fin réelle côté serveur
+  const suivreJobAnalyse = useCallback(
+    (jobId: string, analysisType: AnalysisKind) => {
+      if (pollingTimersRef.current.has(jobId)) return;
+
+      const tick = async () => {
+        try {
+          const res = await fetch(`${apiUrl}/jobs/${jobId}`);
+          if (!res.ok) {
+            throw new Error(`Impossible de suivre le traitement (${res.status}).`);
+          }
+          const data = (await res.json()) as { job: PersistedJob };
+          const job = data.job;
+
+          if (job.status === "pending" || job.status === "running") {
+            const timer = setTimeout(() => {
+              void tick();
+            }, 900);
+            pollingTimersRef.current.set(jobId, timer);
+            return;
+          }
+
+          pollingTimersRef.current.delete(jobId);
+          setJobsEnCours((prev) => {
+            const next = { ...prev };
+            if (next[analysisType] === jobId) delete next[analysisType];
+            return next;
+          });
+
+          // Rafraîchit la liste complète persistée depuis le serveur
+          const stateRes = await fetch(`${apiUrl}/repo/${depot.repo_id}`);
+          if (stateRes.ok) {
+            const stateData = (await stateRes.json()) as {
+              analyses?: PersistedAnalysis[];
+            };
+            if (Array.isArray(stateData.analyses)) {
+              onAnalysesUpdated(stateData.analyses);
+            }
+          }
+
+          if (job.status === "failed" || job.status === "interrupted") {
+            setErreursParType((prev) => ({
+              ...prev,
+              [analysisType]:
+                job.error_message ?? "Le traitement a échoué ou a été interrompu.",
+            }));
+          }
+        } catch (err) {
+          pollingTimersRef.current.delete(jobId);
+          setJobsEnCours((prev) => {
+            const next = { ...prev };
+            if (next[analysisType] === jobId) delete next[analysisType];
+            return next;
+          });
+          setErreursParType((prev) => ({
+            ...prev,
+            [analysisType]:
+              err instanceof Error ? err.message : "Erreur réseau pendant le suivi.",
+          }));
+        }
+      };
+
+      void tick();
+    },
+    [apiUrl, depot.repo_id, onAnalysesUpdated]
+  );
+
+  // Reprise automatique des jobs d'analyse actifs après actualisation de la page
+  useEffect(() => {
+    const actives = activeJobs.filter(
+      (j) =>
+        j.job_type === "analysis" &&
+        (j.status === "pending" || j.status === "running")
+    );
+    if (actives.length === 0) return;
+
+    const updates: Partial<Record<AnalysisKind, string>> = {};
+    for (const job of actives) {
+      const type = String(job.payload?.analysis_type ?? "") as AnalysisKind;
+      if (!type) continue;
+      updates[type] = job.id;
+      suivreJobAnalyse(job.id, type);
+    }
+
+    if (Object.keys(updates).length > 0) {
+      queueMicrotask(() => {
+        setJobsEnCours((prev) => ({ ...prev, ...updates }));
+      });
+    }
+  }, [activeJobs, suivreJobAnalyse]);
+
+  // Lance une analyse persistée en arrière-plan (dédupliquée côté serveur)
+  const lancerAnalyseAsync = async (
+    analysisType: AnalysisKind,
+    options?: { target?: string; question?: string }
+  ) => {
+    setErreursParType((prev) => ({ ...prev, [analysisType]: undefined }));
+    try {
+      const res = await fetch(`${apiUrl}/repo/${depot.repo_id}/analyses/async`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          analysis_type: analysisType,
+          target: options?.target ?? null,
+          question: options?.question ?? null,
+        }),
+      });
+      if (!res.ok) {
+        let message = `Erreur serveur (${res.status}).`;
+        try {
+          const data = (await res.json()) as { detail?: string };
+          if (data.detail) message = data.detail;
+        } catch {
+          // Conserve le message par défaut
+        }
+        throw new Error(message);
+      }
+
+      const data = (await res.json()) as StartAnalysisResponse;
+      setJobsEnCours((prev) => ({ ...prev, [analysisType]: data.job_id }));
+      if (data.analysis) {
+        onAnalysesUpdated([data.analysis, ...analysesPersistees]);
+      }
+      suivreJobAnalyse(data.job_id, analysisType);
+    } catch (err) {
+      setErreursParType((prev) => ({
+        ...prev,
+        [analysisType]:
+          err instanceof Error ? err.message : "Impossible de lancer l'analyse.",
+      }));
+    }
+  };
 
   const fichiers = useMemo(() => treeData?.files ?? [], [treeData]);
   const langages = useMemo(() => calculerLangages(fichiers), [fichiers]);
 
-  // Fichiers cités par les analyses/conversations du dépôt actif
+  // Fichiers cités par les analyses/conversations persistées
   const fichiersUtilises = useMemo(() => {
     const map = new Map<string, Source[]>();
     const ajouter = (src: Source) => {
@@ -156,7 +313,7 @@ export function ProjectResultsTabs({
     for (const msg of conversation) {
       for (const s of msg.sources ?? []) ajouter(s);
     }
-    for (const p of problemes) {
+    for (const p of parsedQualite.items) {
       if (p.fichier) {
         ajouter({
           file: p.fichier,
@@ -166,26 +323,23 @@ export function ProjectResultsTabs({
       }
     }
     for (const d of resultatImpact?.dependances ?? []) {
-      ajouter({
-        file: d.file,
-        start_line: d.start_line,
-        end_line: d.end_line,
-      });
+      ajouter({ file: d.file, start_line: d.start_line, end_line: d.end_line });
     }
     for (const s of diagnosticErreur?.sources ?? []) ajouter(s);
     return map;
-  }, [conversation, problemes, resultatImpact, diagnosticErreur]);
+  }, [conversation, parsedQualite.items, resultatImpact, diagnosticErreur]);
 
-  // Lecture réelle des manifestes (composer.json, package.json, requirements.txt, pyproject.toml)
+  // Lecture réelle des manifestes pour la détection de frameworks
   useEffect(() => {
-    const cheminsManifestes = fichiers.filter((f) =>
-      /(?:^|\/)(?:composer\.json|package\.json|requirements\.txt|pyproject\.toml)$/i.test(f)
-    ).slice(0, 4);
+    const cheminsManifestes = fichiers
+      .filter((f) =>
+        /(?:^|\/)(?:composer\.json|package\.json|requirements\.txt|pyproject\.toml)$/i.test(f)
+      )
+      .slice(0, 4);
 
     if (cheminsManifestes.length === 0) return;
 
     let annule = false;
-
     queueMicrotask(() => {
       if (!annule) setChargementManifestes(true);
     });
@@ -197,8 +351,7 @@ export function ProjectResultsTabs({
             `${apiUrl}/repo/${depot.repo_id}/file?path=${encodeURIComponent(chemin)}`
           );
           if (!res.ok) return null;
-          const texte = await res.text();
-          return [chemin, texte] as const;
+          return [chemin, await res.text()] as const;
         } catch {
           return null;
         }
@@ -227,118 +380,47 @@ export function ProjectResultsTabs({
   const frameworksActifs =
     manifestes.repoId === depot.repo_id ? manifestes.frameworks : [];
 
-  // Actions connectées aux vrais outils via POST /chat
-  // NB : formulations choisies pour respecter les regex de priorité de agent/orchestrator.py
-  const handleGenererResume = async () => {
-    setChargementResume(true);
-    setErreurResume(null);
-    try {
-      const data = await appelerChat(
-        apiUrl,
-        depot.repo_id,
-        "Résume la structure et l'architecture générale de ce projet à partir du code disponible."
-      );
-      setResumeIa(data.reponse);
-    } catch (err) {
-      setErreurResume(
-        err instanceof Error ? err.message : "Impossible de générer la synthèse."
-      );
-    } finally {
-      setChargementResume(false);
-    }
-  };
-
-  const handleLancerQualite = async (fichierCible?: string) => {
-    setChargementQualite(true);
-    setErreurQualite(null);
-    try {
-      const prompt = fichierCible
-        ? `Analyse la qualité du code dans ${fichierCible}`
-        : "Analyse la qualité globale et la dette du code de ce dépôt";
-      const data = await appelerChat(apiUrl, depot.repo_id, prompt);
-      const parsed = parserReponseQualite(data.reponse, data.sources);
-      setScoreQualite(parsed.score);
-      setCibleQualite(parsed.cible);
-      setProblemes(parsed.items);
-    } catch (err) {
-      setErreurQualite(
-        err instanceof Error ? err.message : "Erreur lors de l'analyse de qualité."
-      );
-    } finally {
-      setChargementQualite(false);
-    }
-  };
-
-  const handleAnalyserErreur = async (messageErreur: string) => {
-    setChargementErreur(true);
-    setErreurDiagnostic(null);
-    try {
-      const data = await appelerChat(
-        apiUrl,
-        depot.repo_id,
-        `Erreur : ${messageErreur}`
-      );
-      setDiagnosticErreur({
-        texte: data.reponse,
-        sources: data.sources,
-        message: messageErreur,
-      });
-    } catch (err) {
-      setErreurDiagnostic(
-        err instanceof Error ? err.message : "Erreur lors du diagnostic."
-      );
-    } finally {
-      setChargementErreur(false);
-    }
-  };
-
-  const handleLancerImpact = async (fichierCible: string) => {
-    setChargementImpact(true);
-    setErreurImpact(null);
-    try {
-      const data = await appelerChat(
-        apiUrl,
-        depot.repo_id,
-        `Quel est l'impact si je modifie ${fichierCible} ?`
-      );
-      setResultatImpact(parserReponseImpact(data.reponse, data.sources, fichierCible));
-    } catch (err) {
-      setErreurImpact(
-        err instanceof Error ? err.message : "Erreur lors de l'analyse d'impact."
-      );
-    } finally {
-      setChargementImpact(false);
-    }
-  };
-
-  const handleLancerTests = async (fichierCible: string) => {
-    setChargementTests(true);
-    setErreurTests(null);
-    try {
-      const data = await appelerChat(
-        apiUrl,
-        depot.repo_id,
-        `Suggère des tests pour ${fichierCible}`
-      );
-      setResultatTests(parserReponseTests(data.reponse, data.sources, fichierCible));
-    } catch (err) {
-      setErreurTests(
-        err instanceof Error ? err.message : "Erreur lors de la suggestion de tests."
-      );
-    } finally {
-      setChargementTests(false);
-    }
-  };
-
   const handleKeyDownOnglets = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     if (e.key === "ArrowRight") {
       e.preventDefault();
-      setOngletActif(ONGLETS[(idx + 1) % ONGLETS.length].id);
+      onChangeOnglet(ONGLETS[(idx + 1) % ONGLETS.length].id);
     } else if (e.key === "ArrowLeft") {
       e.preventDefault();
-      setOngletActif(ONGLETS[(idx - 1 + ONGLETS.length) % ONGLETS.length].id);
+      onChangeOnglet(ONGLETS[(idx - 1 + ONGLETS.length) % ONGLETS.length].id);
     }
   };
+
+  const chargementResume = Boolean(jobsEnCours.overview_summary);
+  const chargementQualite = Boolean(jobsEnCours.quality);
+  const chargementErreur = Boolean(jobsEnCours.error);
+  const chargementImpact = Boolean(jobsEnCours.impact);
+  const chargementTests = Boolean(jobsEnCours.tests);
+
+  const erreurResume =
+    erreursParType.overview_summary ??
+    (resumeEntry?.status === "failed" || resumeEntry?.status === "interrupted"
+      ? resumeEntry.error_message
+      : null);
+  const erreurQualite =
+    erreursParType.quality ??
+    (qualiteEntry?.status === "failed" || qualiteEntry?.status === "interrupted"
+      ? qualiteEntry.error_message
+      : null);
+  const erreurDiagnostic =
+    erreursParType.error ??
+    (errorEntry?.status === "failed" || errorEntry?.status === "interrupted"
+      ? errorEntry.error_message
+      : null);
+  const erreurImpact =
+    erreursParType.impact ??
+    (impactEntry?.status === "failed" || impactEntry?.status === "interrupted"
+      ? impactEntry.error_message
+      : null);
+  const erreurTests =
+    erreursParType.tests ??
+    (testsEntry?.status === "failed" || testsEntry?.status === "interrupted"
+      ? testsEntry.error_message
+      : null);
 
   return (
     <section
@@ -346,23 +428,39 @@ export function ProjectResultsTabs({
       aria-labelledby="titre-resultats-projet"
       className="animate-fade-in-up mt-8 overflow-hidden rounded-2xl border border-slate-700/60 bg-slate-900/70 shadow-2xl backdrop-blur-xl"
     >
-      {/* En-tête de section */}
+      {/* En-tête de section + avertissement de cohérence éventuel */}
       <div className="gold-rule-bottom flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-5 py-4">
         <div>
           <h2 id="titre-resultats-projet" className="text-base font-bold text-slate-100 sm:text-lg">
             Résultats du projet
           </h2>
           <p className="text-xs text-slate-400">
-            Espace d&apos;analyse interactif pour{" "}
+            Persistés côté serveur (SQLite) pour{" "}
             <span className="font-mono text-cyan-300">{depot.nom}</span>
           </p>
         </div>
-        <span className="gold-badge rounded-full border px-3 py-1 font-mono text-[11px] font-medium">
-          {fichiers.length || depot.nb_fichiers} fichiers · {treeData?.nb_chunks ?? depot.nb_chunks ?? 0} chunks
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          {analysesPersistees.length > 0 && (
+            <span className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1 text-[10px] font-medium text-emerald-300">
+              {analysesPersistees.length} analyse{analysesPersistees.length > 1 ? "s" : ""} sauvegardée{analysesPersistees.length > 1 ? "s" : ""}
+            </span>
+          )}
+          <span className="gold-badge rounded-full border px-3 py-1 font-mono text-[11px] font-medium">
+            {fichiers.length || depot.nb_fichiers} fichiers · {treeData?.nb_chunks ?? depot.nb_chunks ?? 0} chunks
+          </span>
+        </div>
       </div>
 
-      {/* Barre d'onglets horizontale sur desktop, grille adaptative sans scroll forcé sur mobile */}
+      {depot.consistency && !depot.consistency.ok && (
+        <div
+          role="alert"
+          className="border-b border-orange-500/30 bg-orange-500/10 px-5 py-2.5 text-xs text-orange-300"
+        >
+          <strong>Incohérence détectée :</strong> {depot.consistency.warnings.join(" ")}
+        </div>
+      )}
+
+      {/* Barre d'onglets horizontale sur desktop, grille adaptative sur mobile */}
       <div
         role="tablist"
         aria-label="Sections des résultats du projet"
@@ -370,6 +468,12 @@ export function ProjectResultsTabs({
       >
         {ONGLETS.map((tab, idx) => {
           const actif = ongletActif === tab.id;
+          const enCoursTab =
+            (tab.id === "overview" && chargementResume) ||
+            (tab.id === "analysis" && (chargementQualite || chargementErreur)) ||
+            (tab.id === "impact" && chargementImpact) ||
+            (tab.id === "tests" && chargementTests);
+
           return (
             <button
               key={tab.id}
@@ -379,7 +483,7 @@ export function ProjectResultsTabs({
               aria-selected={actif}
               aria-controls={`panel-${tab.id}`}
               tabIndex={actif ? 0 : -1}
-              onClick={() => setOngletActif(tab.id)}
+              onClick={() => onChangeOnglet(tab.id)}
               onKeyDown={(e) => handleKeyDownOnglets(e, idx)}
               className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition focus:outline-none focus:ring-2 focus:ring-cyan-400/60 lg:flex-1 ${
                 actif
@@ -387,11 +491,14 @@ export function ProjectResultsTabs({
                   : "border-transparent text-slate-400 hover:bg-slate-800/60 hover:text-slate-100"
               }`}
             >
+              {enCoursTab && (
+                <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-cyan-400" aria-hidden="true" />
+              )}
               <span className="sm:hidden">{tab.court}</span>
               <span className="hidden sm:inline">{tab.label}</span>
-              {tab.id === "analysis" && problemes.length > 0 && (
+              {tab.id === "analysis" && parsedQualite.items.length > 0 && (
                 <span className="rounded-full bg-orange-500/20 px-1.5 py-0.5 font-mono text-[10px] text-orange-300">
-                  {problemes.length}
+                  {parsedQualite.items.length}
                 </span>
               )}
               {tab.id === "assistant" && conversation.length > 0 && (
@@ -404,7 +511,7 @@ export function ProjectResultsTabs({
         })}
       </div>
 
-      {/* Contenu des 6 onglets (monté et masqué avec hidden pour conserver les données/états) */}
+      {/* Contenu des 6 onglets */}
       <div className="p-4 sm:p-5">
         <div
           id="panel-overview"
@@ -423,7 +530,7 @@ export function ProjectResultsTabs({
             resumeIa={resumeIa}
             chargementResume={chargementResume}
             erreurResume={erreurResume}
-            onGenererResume={() => void handleGenererResume()}
+            onGenererResume={() => void lancerAnalyseAsync("overview_summary")}
             onRechargerTree={onRechargerTree}
             renderMarkdown={renderMarkdown}
           />
@@ -453,16 +560,20 @@ export function ProjectResultsTabs({
         >
           <CodeAnalysisTab
             fichiers={fichiers}
-            scoreQualite={scoreQualite}
-            cibleQualite={cibleQualite}
-            problemes={problemes}
+            scoreQualite={parsedQualite.score}
+            cibleQualite={parsedQualite.cible}
+            problemes={parsedQualite.items}
             chargementQualite={chargementQualite}
             erreurQualite={erreurQualite}
             diagnosticErreur={diagnosticErreur}
             chargementErreur={chargementErreur}
             erreurDiagnostic={erreurDiagnostic}
-            onLancerQualite={(cible) => void handleLancerQualite(cible)}
-            onAnalyserErreur={(msg) => void handleAnalyserErreur(msg)}
+            onLancerQualite={(cible) =>
+              void lancerAnalyseAsync("quality", { target: cible })
+            }
+            onAnalyserErreur={(msg) =>
+              void lancerAnalyseAsync("error", { target: msg })
+            }
             onOuvrirSource={onOuvrirSource}
             renderMarkdown={renderMarkdown}
           />
@@ -479,7 +590,9 @@ export function ProjectResultsTabs({
             resultat={resultatImpact}
             chargement={chargementImpact}
             erreur={erreurImpact}
-            onLancerImpact={(cible) => void handleLancerImpact(cible)}
+            onLancerImpact={(cible) =>
+              void lancerAnalyseAsync("impact", { target: cible })
+            }
             onOuvrirSource={onOuvrirSource}
           />
         </div>
@@ -495,7 +608,9 @@ export function ProjectResultsTabs({
             resultat={resultatTests}
             chargement={chargementTests}
             erreur={erreurTests}
-            onLancerTests={(cible) => void handleLancerTests(cible)}
+            onLancerTests={(cible) =>
+              void lancerAnalyseAsync("tests", { target: cible })
+            }
             onOuvrirSource={onOuvrirSource}
           />
         </div>

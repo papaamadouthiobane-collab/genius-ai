@@ -5,6 +5,17 @@ import { FormEvent, MouseEvent as ReactMouseEvent, ReactNode, useCallback, useEf
 import { ConfirmDeleteDialog } from "./_components/ConfirmDeleteDialog";
 import { NotificationState, NotificationType, ToastNotification } from "./_components/ToastNotification";
 import { ProjectResultsTabs } from "./_components/ProjectResultsTabs";
+import type {
+  DepotInfo,
+  MessageConversation,
+  OngletId,
+  PersistedAnalysis,
+  PersistedJob,
+  RepoStateResponse,
+  Source,
+  StatutTraitement,
+  TreeResponse,
+} from "./_lib/projectAnalysis";
 
 // Police Inter chargée via next/font/google (fallback system-ui automatique)
 const inter = Inter({
@@ -15,11 +26,22 @@ const inter = Inter({
 // URL de base de l'API FastAPI locale
 const API_URL = "http://localhost:8000";
 
-// Clés de persistance dans localStorage
-const STORAGE_DEPOTS = "genius_ai_depots_v1";
-const STORAGE_HISTORIQUES = "genius_ai_historiques_v1";
+// Clés légères de navigation et préférences d'affichage dans localStorage
+// (les projets, fichiers, analyses et conversations sont persistés côté serveur en SQLite)
+const STORAGE_ACTIVE_REPO = "genius_ai_active_repo_v1";
+const STORAGE_ACTIVE_TAB = "genius_ai_active_tab_v1";
+const STORAGE_SHOW_RESULTS = "genius_ai_show_results_v1";
 const STORAGE_SIDEBAR_REPLIEE = "genius_ai_sidebar_repliee_v1";
 const STORAGE_THEME = "genius_ai_theme_v1";
+
+const VALID_TABS: OngletId[] = [
+  "overview",
+  "explorer",
+  "analysis",
+  "impact",
+  "tests",
+  "assistant",
+];
 
 type ThemeMode = "dark" | "light";
 
@@ -139,9 +161,6 @@ function obtenirGroupeDate(isoDate?: string): { cle: string; label: string; ordr
   };
 }
 
-// Statut d'exécution d'un traitement enregistré dans l'historique
-type StatutTraitement = "reussi" | "en_cours" | "echoue";
-
 // Styles visuels (texte explicite + couleurs + indicateur) pour chaque statut
 const STYLES_STATUTS: Record<
   StatutTraitement,
@@ -223,15 +242,6 @@ function regrouperTraitementsParDate(
   return Array.from(groupes.values()).sort((a, b) => b.ordre - a.ordre);
 }
 
-// Représente une source retournée par POST /chat
-interface Source {
-  file: string;
-  start_line: number;
-  end_line: number;
-  outil?: string;
-  erreur?: boolean;
-}
-
 // Liste des outils disponibles affichée en légende dans le footer
 const OUTILS_AGENT = [
   "chercher_code",
@@ -311,48 +321,13 @@ const STYLES_OUTILS: Record<
   },
 };
 
-// Représente la réponse JSON de POST /chat
-interface ChatResponse {
-  reponse: string;
-  sources: Source[];
-  outil?: string;
-}
-
 // Représente la réponse JSON de POST /repo/upload
 interface UploadResponse {
   repo_id: string;
   nb_fichiers: number;
   nb_chunks: number;
-}
-
-// Représente la réponse JSON de GET /repo/{repo_id}/tree
-interface TreeResponse {
-  repo_id: string;
-  files: string[];
-  nb_chunks: number;
-}
-
-// Représente un dépôt indexé stocké dans localStorage
-interface DepotInfo {
-  repo_id: string;
-  nom: string;
-  nb_fichiers: number;
-  nb_chunks?: number;
-  taille_zip?: number;
-  date: string;
-}
-
-// Représente un échange question/réponse (traitement) dans l'historique d'un dépôt
-interface MessageConversation {
-  id: string;
-  titre?: string;
-  question: string;
-  reponse: string;
-  sources: Source[];
-  outil: string | null;
-  date: string;
-  statut?: StatutTraitement;
-  erreur?: string;
+  project?: DepotInfo;
+  job_id?: string;
 }
 
 // Compte combien de sources retournées sont réellement citées dans la réponse
@@ -1093,6 +1068,7 @@ export default function Home() {
   const finConversationRef = useRef<HTMLDivElement>(null);
   const triggerSuppressionRef = useRef<HTMLElement | null>(null);
   const notificationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chatPollTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const dernierSupprimeRef = useRef<{
     repoId: string;
     message: MessageConversation;
@@ -1104,6 +1080,11 @@ export default function Home() {
   const [repoId, setRepoId] = useState("test1");
   const [depots, setDepots] = useState<DepotInfo[]>([DEPOT_PAR_DEFAUT]);
   const [historiques, setHistoriques] = useState<Record<string, MessageConversation[]>>({});
+  const [analysesParDepot, setAnalysesParDepot] = useState<Record<string, PersistedAnalysis[]>>({});
+  const [activeJobsParDepot, setActiveJobsParDepot] = useState<Record<string, PersistedJob[]>>({});
+  const [ongletActif, setOngletActif] = useState<OngletId>("overview");
+  const [restaurationEnCours, setRestaurationEnCours] = useState(true);
+  const [erreurRestauration, setErreurRestauration] = useState<string | null>(null);
   const [stockageCharge, setStockageCharge] = useState(false);
   const [sidebarOuverteMobile, setSidebarOuverteMobile] = useState(false);
   const [sidebarRepliee, setSidebarRepliee] = useState(false);
@@ -1157,10 +1138,15 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    const timers = chatPollTimersRef.current;
     return () => {
       if (notificationTimerRef.current) {
         clearTimeout(notificationTimerRef.current);
       }
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
     };
   }, []);
 
@@ -1264,76 +1250,282 @@ export default function Home() {
     }
   };
 
-  // Chargement initial des dépôts, historiques, thème et préférence de volet depuis localStorage
+  // Sauvegarde la préférence d'onglet actif (navigation légère uniquement)
+  const handleChangeOnglet = useCallback((nouvelOnglet: OngletId) => {
+    setOngletActif(nouvelOnglet);
+    try {
+      localStorage.setItem(STORAGE_ACTIVE_TAB, nouvelOnglet);
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  // Poll un job de chat asynchrone jusqu'à sa fin réelle côté serveur (évite tout doublon après refresh)
+  const suivreJobChat = useCallback(
+    (jobId: string, repoCible: string, conversationId?: string) => {
+      if (chatPollTimersRef.current.has(jobId)) return;
+
+      const tick = async () => {
+        try {
+          const res = await fetch(`${API_URL}/jobs/${jobId}`);
+          if (!res.ok) {
+            throw new Error(`Impossible de suivre le traitement (${res.status}).`);
+          }
+          const data = (await res.json()) as { job: PersistedJob };
+          const job = data.job;
+
+          if (job.status === "pending" || job.status === "running") {
+            const timer = setTimeout(() => {
+              void tick();
+            }, 900);
+            chatPollTimersRef.current.set(jobId, timer);
+            return;
+          }
+
+          chatPollTimersRef.current.delete(jobId);
+          setActiveJobsParDepot((prev) => ({
+            ...prev,
+            [repoCible]: (prev[repoCible] ?? []).filter((j) => j.id !== jobId),
+          }));
+
+          // Recharge l'état persisté exact du projet pour synchroniser la conversation
+          const stateRes = await fetch(`${API_URL}/repo/${repoCible}`);
+          if (stateRes.ok) {
+            const state = (await stateRes.json()) as RepoStateResponse;
+            setHistoriques((prev) => ({ ...prev, [repoCible]: state.conversations }));
+            const cibleConv =
+              state.conversations.find((c) => c.id === conversationId) ??
+              [...state.conversations].reverse().find((c) => c.statut === "reussi");
+            if (cibleConv && cibleConv.statut === "reussi") {
+              setReponse(cibleConv.reponse);
+              setSources(cibleConv.sources ?? []);
+              setOutilUtilise(cibleConv.outil ?? null);
+            }
+          }
+
+          setChargement(false);
+          if (job.status === "failed" || job.status === "interrupted") {
+            const msg = job.error_message ?? "Le traitement a échoué ou a été interrompu.";
+            setErreur(msg);
+            afficherNotification("erreur", msg);
+          } else {
+            afficherNotification("succes", "Analyse terminée et sauvegardée sur le serveur.");
+          }
+        } catch (err) {
+          chatPollTimersRef.current.delete(jobId);
+          setChargement(false);
+          const msg = err instanceof Error ? err.message : "Erreur de suivi du traitement.";
+          setErreur(msg);
+        }
+      };
+
+      void tick();
+    },
+    [afficherNotification]
+  );
+
+  // Restaure l'état complet persisté d'un projet depuis le serveur (SQLite + fichiers)
+  const restaurerProjetServeur = useCallback(
+    async (idDepot: string, afficherLoader = true): Promise<boolean> => {
+      if (afficherLoader) {
+        setRestaurationEnCours(true);
+      }
+      setErreurRestauration(null);
+      setChargementTree(true);
+      setErreurTree(null);
+
+      try {
+        const res = await fetch(`${API_URL}/repo/${idDepot}`);
+        if (res.status === 404) {
+          setErreurRestauration(
+            `Le projet « ${idDepot} » est introuvable sur le serveur.`
+          );
+          setTreeData(null);
+          return false;
+        }
+        if (!res.ok) {
+          let message = `Échec de la restauration du projet (${res.status}).`;
+          try {
+            const data = (await res.json()) as { detail?: string };
+            if (data.detail) message = data.detail;
+          } catch {
+            // Garde le message par défaut
+          }
+          setErreurRestauration(message);
+          return false;
+        }
+
+        const state = (await res.json()) as RepoStateResponse;
+        const proj = state.project;
+
+        setRepoId(proj.repo_id);
+        setDepots((prev) => [
+          proj,
+          ...prev.filter((d) => d.repo_id !== proj.repo_id),
+        ]);
+        setTreeData(state.tree);
+        if (!state.tree) {
+          setErreurTree("Fichier d'arborescence absent sur le serveur.");
+        }
+        setHistoriques((prev) => ({
+          ...prev,
+          [proj.repo_id]: state.conversations,
+        }));
+        setAnalysesParDepot((prev) => ({
+          ...prev,
+          [proj.repo_id]: state.analyses,
+        }));
+        setActiveJobsParDepot((prev) => ({
+          ...prev,
+          [proj.repo_id]: state.active_jobs,
+        }));
+
+        const dernierReussi = [...state.conversations]
+          .reverse()
+          .find((m) => m.statut === "reussi");
+        if (dernierReussi) {
+          setReponse(dernierReussi.reponse);
+          setSources(dernierReussi.sources ?? []);
+          setOutilUtilise(dernierReussi.outil ?? null);
+        } else {
+          setReponse(null);
+          setSources([]);
+          setOutilUtilise(null);
+        }
+
+        if (proj.nb_fichiers > 0 || proj.repo_id.startsWith("repo_")) {
+          setProjetCharge({
+            repo_id: proj.repo_id,
+            nb_fichiers: proj.nb_fichiers,
+            nb_chunks: proj.nb_chunks ?? 0,
+            project: proj,
+          });
+          setNomArchive(proj.nom);
+          setAfficherResultatsProjet(true);
+        } else {
+          setProjetCharge(null);
+          setNomArchive(null);
+        }
+
+        if (proj.consistency && !proj.consistency.ok) {
+          setErreurRestauration(
+            `Projet restauré avec avertissement : ${proj.consistency.warnings.join(" ")}`
+          );
+        }
+
+        // Reprise automatique des jobs de chat encore en cours (sans relancer l'agent)
+        const chatJobsActifs = state.active_jobs.filter(
+          (j) =>
+            j.job_type === "chat" &&
+            (j.status === "pending" || j.status === "running")
+        );
+        if (chatJobsActifs.length > 0) {
+          setChargement(true);
+          for (const j of chatJobsActifs) {
+            const convId =
+              typeof j.payload?.conversation_id === "string"
+                ? j.payload.conversation_id
+                : undefined;
+            suivreJobChat(j.id, proj.repo_id, convId);
+          }
+        } else {
+          setChargement(false);
+        }
+
+        try {
+          localStorage.setItem(STORAGE_ACTIVE_REPO, proj.repo_id);
+        } catch {
+          // Ignore
+        }
+        return true;
+      } catch {
+        setErreurRestauration(
+          "Impossible de contacter le serveur pour restaurer vos données. Vérifie que l'API FastAPI est démarrée."
+        );
+        return false;
+      } finally {
+        setChargementTree(false);
+        if (afficherLoader) {
+          setRestaurationEnCours(false);
+        }
+      }
+    },
+    [suivreJobChat]
+  );
+
+  // Chargement initial : préférences légères (localStorage) + restauration complète depuis le serveur
   useEffect(() => {
     let actif = true;
 
-    queueMicrotask(() => {
-      if (!actif) return;
+    const initialiser = async () => {
+      let preferredRepo = "";
       try {
         const themeBrut = localStorage.getItem(STORAGE_THEME);
         const themeInitial: ThemeMode = themeBrut === "light" ? "light" : "dark";
         setTheme(themeInitial);
         appliquerThemeDom(themeInitial);
 
-        const replieeBrute = localStorage.getItem(STORAGE_SIDEBAR_REPLIEE);
-        if (replieeBrute === "true") {
+        if (localStorage.getItem(STORAGE_SIDEBAR_REPLIEE) === "true") {
           setSidebarRepliee(true);
         }
-
-        const depotsBruts = localStorage.getItem(STORAGE_DEPOTS);
-        if (depotsBruts) {
-          const parsed = JSON.parse(depotsBruts) as DepotInfo[];
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            setDepots(parsed);
-          }
+        const savedTab = localStorage.getItem(STORAGE_ACTIVE_TAB) as OngletId | null;
+        if (savedTab && VALID_TABS.includes(savedTab)) {
+          setOngletActif(savedTab);
         }
-
-        const histBruts = localStorage.getItem(STORAGE_HISTORIQUES);
-        if (histBruts) {
-          const parsed = JSON.parse(histBruts) as Record<string, MessageConversation[]>;
-          if (parsed && typeof parsed === "object") {
-            // Normalise d'éventuels traitements restés « en cours » après un rechargement
-            const normalise: Record<string, MessageConversation[]> = {};
-            for (const [id, liste] of Object.entries(parsed)) {
-              if (!Array.isArray(liste)) continue;
-              normalise[id] = liste.map((m) =>
-                m.statut === "en_cours"
-                  ? {
-                      ...m,
-                      statut: "echoue" as StatutTraitement,
-                      erreur: m.erreur ?? "Analyse interrompue avant la fin.",
-                    }
-                  : m
-              );
-            }
-            setHistoriques(normalise);
-            const convInitiale = normalise["test1"] ?? [];
-            if (convInitiale.length > 0) {
-              const dernier = convInitiale[convInitiale.length - 1];
-              if (obtenirStatutTraitement(dernier) === "reussi") {
-                setReponse(dernier.reponse);
-                setSources(dernier.sources ?? []);
-                setOutilUtilise(dernier.outil ?? null);
-              }
-            }
-          }
+        if (localStorage.getItem(STORAGE_SHOW_RESULTS) === "true") {
+          setAfficherResultatsProjet(true);
         }
+        preferredRepo = localStorage.getItem(STORAGE_ACTIVE_REPO) ?? "";
       } catch {
-        // Ignore les données corrompues dans localStorage
+        // Ignore les erreurs localStorage
       } finally {
-        setStockageCharge(true);
+        if (actif) setStockageCharge(true);
       }
 
-      void chargerArborescenceSilencieuse("test1");
-    });
+      try {
+        const listRes = await fetch(`${API_URL}/repos`);
+        if (!listRes.ok) {
+          throw new Error(`Erreur serveur (${listRes.status}) lors du chargement des projets.`);
+        }
+        const listData = (await listRes.json()) as { projects: DepotInfo[] };
+        if (!actif) return;
+
+        const projects = Array.isArray(listData.projects) ? listData.projects : [];
+        if (projects.length > 0) {
+          setDepots(projects);
+        }
+
+        const existsPreferred =
+          preferredRepo && projects.some((p) => p.repo_id === preferredRepo);
+        const cible = existsPreferred
+          ? preferredRepo
+          : projects[0]?.repo_id ?? "test1";
+
+        if (preferredRepo && !existsPreferred) {
+          setErreurRestauration(
+            `Le dernier projet sélectionné (« ${preferredRepo} ») est introuvable sur le serveur. Ouverture de « ${cible} ».`
+          );
+        }
+
+        await restaurerProjetServeur(cible, false);
+      } catch {
+        if (!actif) return;
+        setErreurRestauration(
+          "Impossible de joindre l'API GENIUS AI pour restaurer les projets persistés."
+        );
+      } finally {
+        if (actif) setRestaurationEnCours(false);
+      }
+    };
+
+    void initialiser();
 
     return () => {
       actif = false;
     };
-  }, [appliquerThemeDom]);
+  }, [appliquerThemeDom, restaurerProjetServeur]);
 
-  // Persiste l'état replié / déplié du volet latéral sur desktop
+  // Persiste l'état replié / déplié du volet latéral sur desktop (préférence UI légère)
   useEffect(() => {
     if (!stockageCharge) return;
     try {
@@ -1343,25 +1535,15 @@ export default function Home() {
     }
   }, [sidebarRepliee, stockageCharge]);
 
-  // Persiste les dépôts dans localStorage
+  // Persiste uniquement l'indicateur d'ouverture de la section Résultats (navigation légère)
   useEffect(() => {
     if (!stockageCharge) return;
     try {
-      localStorage.setItem(STORAGE_DEPOTS, JSON.stringify(depots));
+      localStorage.setItem(STORAGE_SHOW_RESULTS, String(afficherResultatsProjet));
     } catch {
-      // Ignore si quota localStorage dépassé
+      // Ignore
     }
-  }, [depots, stockageCharge]);
-
-  // Persiste les historiques de conversation par dépôt dans localStorage
-  useEffect(() => {
-    if (!stockageCharge) return;
-    try {
-      localStorage.setItem(STORAGE_HISTORIQUES, JSON.stringify(historiques));
-    } catch {
-      // Ignore si quota localStorage dépassé
-    }
-  }, [historiques, stockageCharge]);
+  }, [afficherResultatsProjet, stockageCharge]);
 
   // Fait progresser visuellement les 3 étapes de l'agent pendant l'appel API
   useEffect(() => {
@@ -1482,44 +1664,15 @@ export default function Home() {
     telechargerTxt(`genius-ai-conversation-${repoId}-${Date.now()}.txt`, contenu);
   };
 
-  // Change le dépôt actif, restaure sa conversation et recharge son arborescence
+  // Change le dépôt actif, restaure ses données persistées depuis le serveur
   const handleSelectionnerDepot = (depot: DepotInfo) => {
-    setRepoId(depot.repo_id);
     setSidebarOuverteMobile(false);
     setTraitementSelectionneId(null);
     setFiltreHistorique("");
     setErreur(null);
     setErreurUpload(null);
     setSourceActive(null);
-    setTreeData(null);
-
-    const conv = historiques[depot.repo_id] ?? [];
-    const dernierReussi = [...conv]
-      .reverse()
-      .find((m) => obtenirStatutTraitement(m) === "reussi");
-    if (dernierReussi) {
-      setReponse(dernierReussi.reponse);
-      setSources(dernierReussi.sources ?? []);
-      setOutilUtilise(dernierReussi.outil ?? null);
-    } else {
-      setReponse(null);
-      setSources([]);
-      setOutilUtilise(null);
-    }
-
-    if (depot.nb_fichiers > 0) {
-      setProjetCharge({
-        repo_id: depot.repo_id,
-        nb_fichiers: depot.nb_fichiers,
-        nb_chunks: depot.nb_chunks ?? 0,
-      });
-      setNomArchive(depot.nom);
-    } else {
-      setProjetCharge(null);
-      setNomArchive(null);
-    }
-
-    void chargerArborescenceSilencieuse(depot.repo_id);
+    void restaurerProjetServeur(depot.repo_id, true);
   };
 
   // Démarre l'édition inline du nom d'un dépôt
@@ -1528,19 +1681,35 @@ export default function Home() {
     setNouveauNomDepot(depot.nom);
   };
 
-  // Valide le nouveau nom du dépôt
-  const handleValiderRenommage = (idDepot: string) => {
+  // Valide le nouveau nom du dépôt et le persiste côté serveur (PATCH /repo/{repoId})
+  const handleValiderRenommage = async (idDepot: string) => {
     const nomNettoye = nouveauNomDepot.trim();
-    if (nomNettoye) {
+    setDepotEnRenommage(null);
+    setNouveauNomDepot("");
+    if (!nomNettoye) return;
+
+    try {
+      const res = await fetch(`${API_URL}/repo/${idDepot}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: nomNettoye }),
+      });
+      if (!res.ok) {
+        throw new Error(`Impossible de renommer le projet (${res.status}).`);
+      }
       setDepots((prev) =>
         prev.map((d) => (d.repo_id === idDepot ? { ...d, nom: nomNettoye } : d))
       );
       if (idDepot === repoId) {
         setNomArchive(nomNettoye);
       }
+      afficherNotification("succes", `Projet renommé en « ${nomNettoye} ».`);
+    } catch (err) {
+      afficherNotification(
+        "erreur",
+        err instanceof Error ? err.message : "Erreur lors du renommage serveur."
+      );
     }
-    setDepotEnRenommage(null);
-    setNouveauNomDepot("");
   };
 
   // Rouvre un traitement enregistré sans relancer l'analyse
@@ -1576,20 +1745,6 @@ export default function Home() {
     }
   };
 
-  // Persiste explicitement un dictionnaire d'historiques afin de détecter les échecs
-  const sauvegarderHistoriquesLocal = (
-    donnees: Record<string, MessageConversation[]>
-  ): { ok: boolean; message?: string } => {
-    try {
-      localStorage.setItem(STORAGE_HISTORIQUES, JSON.stringify(donnees));
-      return { ok: true };
-    } catch (err) {
-      const detail =
-        err instanceof Error ? err.message : "Stockage local indisponible.";
-      return { ok: false, message: detail };
-    }
-  };
-
   // Ouvre la modale <dialog> pour vider l'historique d'un dépôt
   const demanderViderHistorique = (
     idDepot: string,
@@ -1606,20 +1761,30 @@ export default function Home() {
     });
   };
 
-  // Efface l'historique de conversation d'un dépôt spécifique (appelé après confirmation)
-  const executerViderHistoriqueDepot = (idDepot: string, nbTraitements: number) => {
-    const suivant = { ...historiques };
-    delete suivant[idDepot];
-    const res = sauvegarderHistoriquesLocal(suivant);
-    if (!res.ok) {
+  // Efface l'historique de conversation d'un dépôt côté serveur (DELETE /repo/{id}/conversations)
+  const executerViderHistoriqueDepot = async (idDepot: string, nbTraitements: number) => {
+    try {
+      const res = await fetch(`${API_URL}/repo/${idDepot}/conversations`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        throw new Error(`Échec de la suppression serveur (${res.status}).`);
+      }
+    } catch (err) {
       afficherNotification(
         "erreur",
-        `Échec de la suppression de l'historique : ${res.message ?? "erreur inconnue."}`
+        err instanceof Error
+          ? err.message
+          : "Impossible de supprimer l'historique sur le serveur."
       );
       return;
     }
 
-    setHistoriques(suivant);
+    setHistoriques((prev) => {
+      const suivant = { ...prev };
+      delete suivant[idDepot];
+      return suivant;
+    });
     dernierSupprimeRef.current = null;
     if (idDepot === repoId) {
       setTraitementSelectionneId(null);
@@ -1637,11 +1802,35 @@ export default function Home() {
     );
   };
 
-  // Restaure le dernier traitement supprimé individuellement
+  // Restaure le dernier traitement supprimé individuellement côté serveur
   const restaurerDernierTraitement = () => {
     const archive = dernierSupprimeRef.current;
     if (!archive) return;
     dernierSupprimeRef.current = null;
+
+    const statusServer =
+      archive.message.statut === "echoue"
+        ? "failed"
+        : archive.message.statut === "en_cours"
+          ? "running"
+          : "completed";
+
+    void fetch(`${API_URL}/repo/${archive.repoId}/conversations/restore`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: archive.message.id,
+        question: archive.message.question,
+        reponse: archive.message.reponse,
+        sources: archive.message.sources ?? [],
+        outil: archive.message.outil,
+        status: statusServer,
+        error_message: archive.message.erreur ?? null,
+        created_at: archive.message.date,
+      }),
+    }).catch(() => {
+      afficherNotification("erreur", "Échec de la restauration côté serveur.");
+    });
 
     setHistoriques((prev) => {
       const actuelle = prev[archive.repoId] ?? [];
@@ -1649,9 +1838,7 @@ export default function Home() {
       const copie = [...actuelle];
       const pos = Math.min(Math.max(archive.index, 0), copie.length);
       copie.splice(pos, 0, archive.message);
-      const suivant = { ...prev, [archive.repoId]: copie };
-      sauvegarderHistoriquesLocal(suivant);
-      return suivant;
+      return { ...prev, [archive.repoId]: copie };
     });
 
     if (archive.repoId === repoId) {
@@ -1669,24 +1856,30 @@ export default function Home() {
     afficherNotification("succes", `Analyse « ${titre} » restaurée.`);
   };
 
-  // Supprime un traitement individuel avec possibilité d'annuler pendant quelques secondes
-  const handleSupprimerMessage = (messageId: string) => {
+  // Supprime un traitement individuel côté serveur avec possibilité d'annuler
+  const handleSupprimerMessage = async (messageId: string) => {
     const actuelle = historiques[repoId] ?? [];
     const index = actuelle.findIndex((m) => m.id === messageId);
     if (index === -1) return;
 
     const cible = actuelle[index];
-    const filtree = actuelle.filter((m) => m.id !== messageId);
-    const suivant = { ...historiques, [repoId]: filtree };
-    const sauvegarde = sauvegarderHistoriquesLocal(suivant);
-    if (!sauvegarde.ok) {
+    try {
+      const res = await fetch(
+        `${API_URL}/repo/${repoId}/conversations/${encodeURIComponent(messageId)}`,
+        { method: "DELETE" }
+      );
+      if (!res.ok && res.status !== 404) {
+        throw new Error(`Erreur serveur (${res.status}).`);
+      }
+    } catch (err) {
       afficherNotification(
         "erreur",
-        `Impossible de supprimer ce traitement : ${sauvegarde.message ?? "erreur de stockage."}`
+        err instanceof Error ? err.message : "Impossible de supprimer ce traitement."
       );
       return;
     }
 
+    const filtree = actuelle.filter((m) => m.id !== messageId);
     dernierSupprimeRef.current = {
       repoId,
       message: cible,
@@ -1694,7 +1887,7 @@ export default function Home() {
       etaitSelectionne: traitementSelectionneId === messageId,
     };
 
-    setHistoriques(suivant);
+    setHistoriques((prev) => ({ ...prev, [repoId]: filtree }));
 
     if (traitementSelectionneId === messageId) {
       setTraitementSelectionneId(null);
@@ -1734,28 +1927,38 @@ export default function Home() {
     });
   };
 
-  // Supprime un dépôt de localStorage après confirmation
-  const executerSupprimerDepot = (depot: DepotInfo, nbTraitements: number) => {
-    const restants = depots.filter((d) => d.repo_id !== depot.repo_id);
-    const nouveauxDepots = restants.length > 0 ? restants : [DEPOT_PAR_DEFAUT];
-    const nouveauxHistoriques = { ...historiques };
-    delete nouveauxHistoriques[depot.repo_id];
-
+  // Supprime un dépôt et ses données persistées côté serveur (DELETE /repo/{repoId})
+  const executerSupprimerDepot = async (depot: DepotInfo, nbTraitements: number) => {
     try {
-      localStorage.setItem(STORAGE_DEPOTS, JSON.stringify(nouveauxDepots));
-      localStorage.setItem(STORAGE_HISTORIQUES, JSON.stringify(nouveauxHistoriques));
+      const res = await fetch(`${API_URL}/repo/${depot.repo_id}`, {
+        method: "DELETE",
+      });
+      if (!res.ok && res.status !== 404) {
+        throw new Error(`Erreur serveur (${res.status}).`);
+      }
     } catch (err) {
-      const detail = err instanceof Error ? err.message : "erreur inconnue.";
-      afficherNotification("erreur", `Échec de la suppression du dépôt : ${detail}`);
+      afficherNotification(
+        "erreur",
+        err instanceof Error ? err.message : "Échec de la suppression du dépôt."
+      );
       return;
     }
 
-    setDepots(nouveauxDepots);
-    setHistoriques(nouveauxHistoriques);
-    dernierSupprimeRef.current = null;
+    const restants = depots.filter((d) => d.repo_id !== depot.repo_id);
+    const nouveauxDepots = restants.length > 0 ? restants : [DEPOT_PAR_DEFAUT];
 
-    // Tentative de suppression backend (ignorée silencieusement si route absente)
-    void fetch(`${API_URL}/repo/${depot.repo_id}`, { method: "DELETE" }).catch(() => {});
+    setDepots(nouveauxDepots);
+    setHistoriques((prev) => {
+      const next = { ...prev };
+      delete next[depot.repo_id];
+      return next;
+    });
+    setAnalysesParDepot((prev) => {
+      const next = { ...prev };
+      delete next[depot.repo_id];
+      return next;
+    });
+    dernierSupprimeRef.current = null;
 
     if (depot.repo_id === repoId) {
       handleSelectionnerDepot(nouveauxDepots[0]);
@@ -1767,7 +1970,7 @@ export default function Home() {
     );
   };
 
-  // Ouvre la modale <dialog> pour réinitialiser tout l'historique et tous les dépôts
+  // Ouvre la modale <dialog> pour réinitialiser tous les projets et historiques serveur
   const demanderToutEffacer = (event: ReactMouseEvent<HTMLButtonElement>) => {
     triggerSuppressionRef.current = event.currentTarget;
     const totalTraitements = Object.values(historiques).reduce(
@@ -1781,23 +1984,30 @@ export default function Home() {
     });
   };
 
-  // Réinitialise complètement localStorage (dépôts + historiques) après confirmation
-  const executerToutEffacer = (nbTraitements: number) => {
+  // Supprime tous les projets/conversations côté serveur (conserve demo-repo/test1)
+  const executerToutEffacer = async (nbTraitements: number) => {
     try {
-      localStorage.removeItem(STORAGE_DEPOTS);
-      localStorage.removeItem(STORAGE_HISTORIQUES);
+      await Promise.all(
+        depots.map((d) =>
+          d.repo_id === "test1"
+            ? fetch(`${API_URL}/repo/test1/conversations`, { method: "DELETE" })
+            : fetch(`${API_URL}/repo/${d.repo_id}`, { method: "DELETE" })
+        )
+      );
+      localStorage.removeItem(STORAGE_ACTIVE_REPO);
+      localStorage.removeItem(STORAGE_ACTIVE_TAB);
+      localStorage.removeItem(STORAGE_SHOW_RESULTS);
     } catch (err) {
       const detail = err instanceof Error ? err.message : "erreur inconnue.";
-      afficherNotification(
-        "erreur",
-        `Échec de la suppression de l'historique : ${detail}`
-      );
+      afficherNotification("erreur", `Échec de la suppression : ${detail}`);
       return;
     }
 
     dernierSupprimeRef.current = null;
     setDepots([DEPOT_PAR_DEFAUT]);
     setHistoriques({});
+    setAnalysesParDepot({});
+    setActiveJobsParDepot({});
     setRepoId("test1");
     setTraitementSelectionneId(null);
     setReponse(null);
@@ -1805,14 +2015,12 @@ export default function Home() {
     setOutilUtilise(null);
     setProjetCharge(null);
     setNomArchive(null);
-    setTreeData(null);
-    setSourceActive(null);
     setFiltreDepots("");
     setFiltreHistorique("");
     setErreur(null);
     setErreurUpload(null);
     setQuestion("");
-    void chargerArborescenceSilencieuse("test1");
+    void restaurerProjetServeur("test1", false);
 
     afficherNotification(
       "succes",
@@ -1827,15 +2035,15 @@ export default function Home() {
     setModalSuppression(null);
 
     if (action.type === "vider_historique") {
-      executerViderHistoriqueDepot(action.repoId, action.nbTraitements);
+      void executerViderHistoriqueDepot(action.repoId, action.nbTraitements);
     } else if (action.type === "tout_effacer") {
-      executerToutEffacer(action.nbTraitements);
+      void executerToutEffacer(action.nbTraitements);
     } else if (action.type === "supprimer_depot") {
-      executerSupprimerDepot(action.depot, action.nbTraitements);
+      void executerSupprimerDepot(action.depot, action.nbTraitements);
     }
   };
 
-  // Exécute une question auprès de POST /chat (partagé entre la barre principale et l'onglet Assistant IA)
+  // Lance une question via POST /chat/async (persistée en SQLite, reprise auto après refresh)
   const executerQuestionAgent = async (questionBrute: string) => {
     const questionNettoyee = questionBrute.trim();
     if (!questionNettoyee) {
@@ -1844,18 +2052,6 @@ export default function Home() {
     }
 
     const repoCible = repoId;
-    const messageId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const traitementEnCours: MessageConversation = {
-      id: messageId,
-      titre: genererTitreTraitement(questionNettoyee),
-      question: questionNettoyee,
-      reponse: "",
-      sources: [],
-      outil: null,
-      date: new Date().toISOString(),
-      statut: "en_cours",
-    };
-
     setTraitementSelectionneId(null);
     setChargement(true);
     setEtapeAnalyse(0);
@@ -1863,13 +2059,8 @@ export default function Home() {
     setCopieEffectuee(false);
     setQuestion("");
 
-    setHistoriques((prev) => ({
-      ...prev,
-      [repoCible]: [...(prev[repoCible] ?? []), traitementEnCours],
-    }));
-
     try {
-      const res = await fetch(`${API_URL}/chat`, {
+      const res = await fetch(`${API_URL}/chat/async`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1891,30 +2082,28 @@ export default function Home() {
         throw new Error(message);
       }
 
-      const data = (await res.json()) as ChatResponse;
-      const nouvellesSources = Array.isArray(data.sources) ? data.sources : [];
-      const outil = data.outil ?? null;
+      const data = (await res.json()) as {
+        job_id: string;
+        conversation_id?: string;
+        conversation?: MessageConversation;
+        deduplicated?: boolean;
+      };
 
-      setReponse(data.reponse);
-      setSources(nouvellesSources);
-      setOutilUtilise(outil);
+      if (data.conversation) {
+        setHistoriques((prev) => ({
+          ...prev,
+          [repoCible]: [...(prev[repoCible] ?? []), data.conversation as MessageConversation],
+        }));
+      }
 
-      setHistoriques((prev) => ({
-        ...prev,
-        [repoCible]: (prev[repoCible] ?? []).map((m) =>
-          m.id === messageId
-            ? {
-                ...m,
-                reponse: data.reponse,
-                sources: nouvellesSources,
-                outil,
-                statut: "reussi" as StatutTraitement,
-                erreur: undefined,
-              }
-            : m
-        ),
-      }));
+      if (data.deduplicated) {
+        afficherNotification(
+          "info",
+          "Cette demande est déjà en cours de traitement. Suivi repris sans doublon."
+        );
+      }
 
+      suivreJobChat(data.job_id, repoCible, data.conversation_id);
       setTimeout(() => {
         finConversationRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
       }, 120);
@@ -1924,19 +2113,6 @@ export default function Home() {
           ? err.message
           : "Impossible de contacter l'API GENIUS AI.";
       setErreur(message);
-      setHistoriques((prev) => ({
-        ...prev,
-        [repoCible]: (prev[repoCible] ?? []).map((m) =>
-          m.id === messageId
-            ? {
-                ...m,
-                statut: "echoue" as StatutTraitement,
-                erreur: message,
-              }
-            : m
-        ),
-      }));
-    } finally {
       setChargement(false);
     }
   };
@@ -1982,7 +2158,7 @@ export default function Home() {
       }
 
       const data = (await res.json()) as UploadResponse;
-      const nouveauDepot: DepotInfo = {
+      const nouveauDepot: DepotInfo = data.project ?? {
         repo_id: data.repo_id,
         nom: fichier.name,
         nb_fichiers: data.nb_fichiers,
@@ -1999,17 +2175,13 @@ export default function Home() {
       ]);
       setProjetCharge(data);
       setAfficherResultatsProjet(true);
-      setTreeData(null);
-      setReponse(null);
-      setSources([]);
-      setOutilUtilise(null);
       setSourceActive(null);
       setErreur(null);
       setSidebarOuverteMobile(false);
-      await chargerArborescenceSilencieuse(data.repo_id);
+      await restaurerProjetServeur(data.repo_id, false);
       afficherNotification(
         "succes",
-        `Projet « ${fichier.name} » indexé (${data.nb_fichiers} fichiers, ${data.nb_chunks} chunks).`
+        `Projet « ${fichier.name} » sauvegardé et indexé (${data.nb_fichiers} fichiers, ${data.nb_chunks} chunks).`
       );
       setTimeout(() => {
         resultatsAnchorRef.current?.scrollIntoView({
@@ -2754,6 +2926,30 @@ export default function Home() {
             <span className="inline dark:hidden">Mode sombre</span>
           </button>
         </div>
+
+        {/* Indicateur de restauration / alerte de cohérence serveur */}
+        {restaurationEnCours && (
+          <div className="mb-4 flex items-center gap-2.5 rounded-xl border border-cyan-500/35 bg-slate-900/75 px-4 py-2.5 text-xs text-cyan-200 backdrop-blur-md">
+            <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
+            <span>Restauration de votre espace de travail depuis le serveur…</span>
+          </div>
+        )}
+
+        {erreurRestauration && (
+          <div
+            role="alert"
+            className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-orange-500/40 bg-orange-500/10 px-4 py-2.5 text-xs text-orange-300"
+          >
+            <span>{erreurRestauration}</span>
+            <button
+              type="button"
+              onClick={() => void restaurerProjetServeur(repoId, true)}
+              className="shrink-0 rounded-lg border border-orange-500/40 bg-slate-900/70 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-cyan-400/60"
+            >
+              Réessayer
+            </button>
+          </div>
+        )}
 
         {/* 1. Header : badge, logo, titre dégradé et sous-titre */}
         <header className="animate-fade-in-up mb-10 flex flex-col items-center text-center">
@@ -3551,9 +3747,16 @@ export default function Home() {
             chargementTree={chargementTree}
             erreurTree={erreurTree}
             conversation={conversationActive}
+            analysesPersistees={analysesParDepot[repoId] ?? []}
+            activeJobs={activeJobsParDepot[repoId] ?? []}
+            ongletActif={ongletActif}
+            onChangeOnglet={handleChangeOnglet}
             chargementChatPrincipal={chargement}
             erreurChatPrincipal={erreur}
             onRechargerTree={() => void chargerArborescenceSilencieuse(repoId)}
+            onAnalysesUpdated={(nextAnalyses) =>
+              setAnalysesParDepot((prev) => ({ ...prev, [repoId]: nextAnalyses }))
+            }
             onEnvoyerQuestionAssistant={executerQuestionAgent}
             onOuvrirSource={(src) => void handleOuvrirSource(src)}
             renderMarkdown={(texte) => (
