@@ -33,6 +33,198 @@ const STORAGE_ACTIVE_TAB = "genius_ai_active_tab_v1";
 const STORAGE_SHOW_RESULTS = "genius_ai_show_results_v1";
 const STORAGE_SIDEBAR_REPLIEE = "genius_ai_sidebar_repliee_v1";
 const STORAGE_THEME = "genius_ai_theme_v1";
+const STORAGE_DEPOTS = "genius_ai_depots_v1";
+const STORAGE_HISTORIQUES = "genius_ai_historiques_v1";
+const LEGACY_STORAGE_DEPOTS_KEYS = ["depots", STORAGE_DEPOTS];
+const LEGACY_STORAGE_HISTORIQUES_KEYS = ["historiques", STORAGE_HISTORIQUES];
+
+// Entrée de secours garantissant que test1 reste toujours visible dans la sidebar
+function creerDepotTest1Fallback(): DepotInfo {
+  return {
+    repo_id: "test1",
+    nom: "demo-repo (test1)",
+    nb_fichiers: 0,
+    nb_chunks: 0,
+    date: "",
+    index_status: "missing_files",
+    consistency: {
+      ok: false,
+      files_exist: false,
+      tree_exist: false,
+      index_dir_exist: false,
+      warnings: ["Le dépôt test1 est absent ou inaccessible sur le serveur."],
+    },
+  };
+}
+
+// Vérifie si un dépôt présente une erreur de consistance (fichiers/index manquants ou échec)
+function aErreurConsistanceDepot(depot: DepotInfo): boolean {
+  return (
+    (depot.consistency !== undefined && !depot.consistency.ok) ||
+    depot.index_status === "missing_files" ||
+    depot.index_status === "failed"
+  );
+}
+
+// Message explicite affiché sur la carte d'un dépôt en erreur de consistance
+function obtenirMessageConsistanceDepot(depot: DepotInfo): string {
+  if (depot.consistency?.warnings && depot.consistency.warnings.length > 0) {
+    return depot.consistency.warnings.join(" ");
+  }
+  if (depot.index_error) return depot.index_error;
+  if (depot.index_status === "missing_files") {
+    return "Fichiers du dépôt introuvables sur le serveur.";
+  }
+  return "Index manquant ou en erreur.";
+}
+
+// Lit les métadonnées des dépôts présentes dans localStorage
+function lireDepotsLocalStorage(): DepotInfo[] {
+  try {
+    for (const key of [STORAGE_DEPOTS, "depots"]) {
+      const brut = localStorage.getItem(key);
+      if (!brut) continue;
+      const parsed: unknown = JSON.parse(brut);
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (item): item is DepotInfo =>
+            Boolean(item) &&
+            typeof item === "object" &&
+            typeof (item as DepotInfo).repo_id === "string"
+        );
+      }
+    }
+  } catch {
+    // Ignore un JSON invalide
+  }
+  return [];
+}
+
+// Écrit les métadonnées des dépôts dans localStorage (jamais d'archive ZIP)
+function ecrireDepotsLocalStorage(liste: DepotInfo[]): void {
+  try {
+    const serialized = JSON.stringify(liste);
+    localStorage.setItem(STORAGE_DEPOTS, serialized);
+    if (localStorage.getItem("depots") !== null) {
+      localStorage.setItem("depots", serialized);
+    }
+  } catch {
+    // Ignore si quota localStorage dépassé
+  }
+}
+
+// Fusionne les dépôts du backend (source de vérité) avec localStorage :
+// - supprime de localStorage tout dépôt absent du backend ;
+// - ajoute dans localStorage tout dépôt backend manquant ;
+// - garantit que test1 reste toujours visible.
+function synchroniserLocalStorageAvecServeur(projetsServeur: DepotInfo[]): DepotInfo[] {
+  const idsBackend = new Set(projetsServeur.map((p) => p.repo_id));
+  const mapServeur = new Map(projetsServeur.map((p) => [p.repo_id, p]));
+  const locaux = lireDepotsLocalStorage();
+
+  const fusionnes: DepotInfo[] = [];
+  const ajoutes = new Set<string>();
+
+  // 1. Reprend les dépôts du backend dans leur ordre officiel
+  for (const serveurDepot of projetsServeur) {
+    fusionnes.push(serveurDepot);
+    ajoutes.add(serveurDepot.repo_id);
+  }
+
+  // 2. Ignore les dépôts locaux qui n'existent plus côté backend (supprimés de localStorage)
+  for (const localDepot of locaux) {
+    const serveurDepot = mapServeur.get(localDepot.repo_id);
+    if (serveurDepot && !ajoutes.has(serveurDepot.repo_id)) {
+      fusionnes.push(serveurDepot);
+      ajoutes.add(serveurDepot.repo_id);
+    }
+  }
+
+  // 3. Garantit que test1 reste toujours visible dans la sidebar
+  if (!ajoutes.has("test1")) {
+    fusionnes.unshift(creerDepotTest1Fallback());
+  }
+
+  ecrireDepotsLocalStorage(fusionnes);
+
+  // Nettoie les historiques obsolètes et l'éventuel dépôt actif inexistant dans localStorage
+  try {
+    for (const key of LEGACY_STORAGE_HISTORIQUES_KEYS) {
+      const brut = localStorage.getItem(key);
+      if (!brut) continue;
+      try {
+        const parsed: unknown = JSON.parse(brut);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const nettoye: Record<string, unknown> = {};
+          for (const [id, valeur] of Object.entries(parsed as Record<string, unknown>)) {
+            if (idsBackend.has(id) || id === "test1") {
+              nettoye[id] = valeur;
+            }
+          }
+          localStorage.setItem(key, JSON.stringify(nettoye));
+        }
+      } catch {
+        localStorage.removeItem(key);
+      }
+    }
+
+    const actifLocal = localStorage.getItem(STORAGE_ACTIVE_REPO);
+    if (actifLocal && !idsBackend.has(actifLocal) && actifLocal !== "test1") {
+      localStorage.removeItem(STORAGE_ACTIVE_REPO);
+    }
+  } catch {
+    // Ignore les erreurs localStorage
+  }
+
+  return fusionnes;
+}
+
+// Retire un dépôt supprimé de toutes les clés localStorage (depots + historiques + dépôt actif)
+function supprimerDepotLocalStorage(idDepot: string): void {
+  try {
+    for (const key of LEGACY_STORAGE_DEPOTS_KEYS) {
+      const brut = localStorage.getItem(key);
+      if (!brut) continue;
+      try {
+        const parsed: unknown = JSON.parse(brut);
+        if (Array.isArray(parsed)) {
+          const filtre = parsed.filter(
+            (item) =>
+              !(
+                item &&
+                typeof item === "object" &&
+                (item as { repo_id?: string }).repo_id === idDepot
+              )
+          );
+          localStorage.setItem(key, JSON.stringify(filtre));
+        }
+      } catch {
+        localStorage.removeItem(key);
+      }
+    }
+
+    for (const key of LEGACY_STORAGE_HISTORIQUES_KEYS) {
+      const brut = localStorage.getItem(key);
+      if (!brut) continue;
+      try {
+        const parsed: unknown = JSON.parse(brut);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const copie = { ...(parsed as Record<string, unknown>) };
+          delete copie[idDepot];
+          localStorage.setItem(key, JSON.stringify(copie));
+        }
+      } catch {
+        localStorage.removeItem(key);
+      }
+    }
+
+    if (localStorage.getItem(STORAGE_ACTIVE_REPO) === idDepot) {
+      localStorage.removeItem(STORAGE_ACTIVE_REPO);
+    }
+  } catch {
+    // Ignore les erreurs localStorage
+  }
+}
 
 const VALID_TABS: OngletId[] = [
   "overview",
@@ -1426,6 +1618,43 @@ export default function Home() {
     [suivreJobChat]
   );
 
+  // Recharge la liste officielle des dépôts depuis GET /repos et synchronise localStorage
+  const rechargerDepotsServeur = useCallback(async (): Promise<DepotInfo[]> => {
+    const listRes = await fetch(`${API_URL}/repos`);
+    if (!listRes.ok) {
+      throw new Error(`Erreur serveur (${listRes.status}) lors du chargement des projets.`);
+    }
+    const listData = (await listRes.json()) as { projects: DepotInfo[] };
+    const projects = Array.isArray(listData.projects) ? listData.projects : [];
+    const fusionnes = synchroniserLocalStorageAvecServeur(projects);
+    const idsValides = new Set(fusionnes.map((p) => p.repo_id));
+
+    setDepots(fusionnes);
+    setHistoriques((prev) => {
+      const next: Record<string, MessageConversation[]> = {};
+      for (const [id, conv] of Object.entries(prev)) {
+        if (idsValides.has(id)) next[id] = conv;
+      }
+      return next;
+    });
+    setAnalysesParDepot((prev) => {
+      const next: Record<string, PersistedAnalysis[]> = {};
+      for (const [id, list] of Object.entries(prev)) {
+        if (idsValides.has(id)) next[id] = list;
+      }
+      return next;
+    });
+    setActiveJobsParDepot((prev) => {
+      const next: Record<string, PersistedJob[]> = {};
+      for (const [id, list] of Object.entries(prev)) {
+        if (idsValides.has(id)) next[id] = list;
+      }
+      return next;
+    });
+
+    return fusionnes;
+  }, []);
+
   // Chargement initial : préférences légères (localStorage) + restauration complète depuis le serveur
   useEffect(() => {
     let actif = true;
@@ -1464,16 +1693,14 @@ export default function Home() {
         if (!actif) return;
 
         const projects = Array.isArray(listData.projects) ? listData.projects : [];
-        const projetsValides = projects.filter(
-          (p) => !(p.repo_id === "test1" && (p.nb_chunks ?? 0) === 0 && p.nb_fichiers === 0)
-        );
-        setDepots(projetsValides);
+        const fusionnes = synchroniserLocalStorageAvecServeur(projects);
+        setDepots(fusionnes);
 
         const existsPreferred =
-          preferredRepo && projetsValides.some((p) => p.repo_id === preferredRepo);
+          preferredRepo && fusionnes.some((p) => p.repo_id === preferredRepo);
         const cible = existsPreferred
           ? preferredRepo
-          : projetsValides[0]?.repo_id ?? "";
+          : fusionnes[0]?.repo_id ?? "";
 
         if (!cible) {
           setRepoId("");
@@ -1498,6 +1725,11 @@ export default function Home() {
         await restaurerProjetServeur(cible, false);
       } catch {
         if (!actif) return;
+        const locaux = lireDepotsLocalStorage();
+        const avecTest1 = locaux.some((d) => d.repo_id === "test1")
+          ? locaux
+          : [creerDepotTest1Fallback(), ...locaux];
+        setDepots(avecTest1);
         setErreurRestauration(
           "Impossible de joindre l'API GENIUS AI pour restaurer les projets persistés."
         );
@@ -1636,6 +1868,20 @@ export default function Home() {
     telechargerTxt(`genius-ai-conversation-${repoId}-${Date.now()}.txt`, contenu);
   };
 
+  // Réessaie de charger un dépôt en erreur de consistance sans bloquer l'interface
+  const handleReessayerDepot = async (depot: DepotInfo) => {
+    setErreurRestauration(null);
+    try {
+      await restaurerProjetServeur(depot.repo_id, false);
+      await rechargerDepotsServeur();
+    } catch {
+      afficherNotification(
+        "erreur",
+        `Impossible de recharger « ${depot.nom} ». Vérifiez l'API FastAPI.`
+      );
+    }
+  };
+
   // Change le dépôt actif, restaure ses données persistées depuis le serveur
   const handleSelectionnerDepot = (depot: DepotInfo) => {
     setSidebarOuverteMobile(false);
@@ -1669,9 +1915,11 @@ export default function Home() {
       if (!res.ok) {
         throw new Error(`Impossible de renommer le projet (${res.status}).`);
       }
-      setDepots((prev) =>
-        prev.map((d) => (d.repo_id === idDepot ? { ...d, nom: nomNettoye } : d))
+      const depotsMaj = depots.map((d) =>
+        d.repo_id === idDepot ? { ...d, nom: nomNettoye } : d
       );
+      ecrireDepotsLocalStorage(depotsMaj);
+      setDepots(depotsMaj);
       if (idDepot === repoId) {
         setNomArchive(nomNettoye);
       }
@@ -1938,9 +2186,7 @@ export default function Home() {
       return;
     }
 
-    const restants = depots.filter((d) => d.repo_id !== depot.repo_id);
-
-    setDepots(restants);
+    supprimerDepotLocalStorage(depot.repo_id);
     setHistoriques((prev) => {
       const next = { ...prev };
       delete next[depot.repo_id];
@@ -1951,11 +2197,31 @@ export default function Home() {
       delete next[depot.repo_id];
       return next;
     });
+    setActiveJobsParDepot((prev) => {
+      const next = { ...prev };
+      delete next[depot.repo_id];
+      return next;
+    });
     dernierSupprimeRef.current = null;
 
+    let restants: DepotInfo[];
+    try {
+      restants = await rechargerDepotsServeur();
+    } catch {
+      const filtres = depots.filter((d) => d.repo_id !== depot.repo_id);
+      restants = filtres.some((d) => d.repo_id === "test1")
+        ? filtres
+        : [creerDepotTest1Fallback(), ...filtres];
+      ecrireDepotsLocalStorage(restants);
+      setDepots(restants);
+    }
+
     if (depot.repo_id === repoId) {
-      if (restants.length > 0) {
-        handleSelectionnerDepot(restants[0]);
+      const prochain =
+        restants.find((d) => d.repo_id !== "test1" && !aErreurConsistanceDepot(d)) ??
+        restants[0];
+      if (prochain) {
+        handleSelectionnerDepot(prochain);
       } else {
         setRepoId("");
         setTreeData(null);
@@ -2001,6 +2267,14 @@ export default function Home() {
       localStorage.removeItem(STORAGE_ACTIVE_REPO);
       localStorage.removeItem(STORAGE_ACTIVE_TAB);
       localStorage.removeItem(STORAGE_SHOW_RESULTS);
+      for (const d of depots) {
+        if (d.repo_id !== "test1") {
+          supprimerDepotLocalStorage(d.repo_id);
+        }
+      }
+      for (const key of LEGACY_STORAGE_HISTORIQUES_KEYS) {
+        localStorage.removeItem(key);
+      }
     } catch (err) {
       const detail = err instanceof Error ? err.message : "erreur inconnue.";
       afficherNotification("erreur", `Échec de la suppression : ${detail}`);
@@ -2008,24 +2282,44 @@ export default function Home() {
     }
 
     dernierSupprimeRef.current = null;
-    setDepots([]);
     setHistoriques({});
     setAnalysesParDepot({});
     setActiveJobsParDepot({});
-    setRepoId("");
-    setTreeData(null);
     setTraitementSelectionneId(null);
     setReponse(null);
     setSources([]);
     setOutilUtilise(null);
-    setProjetCharge(null);
-    setNomArchive(null);
-    setAfficherResultatsProjet(false);
     setFiltreDepots("");
     setFiltreHistorique("");
     setErreur(null);
     setErreurUpload(null);
     setQuestion("");
+
+    let restants: DepotInfo[];
+    try {
+      restants = await rechargerDepotsServeur();
+    } catch {
+      const test1Local =
+        depots.find((d) => d.repo_id === "test1") ?? creerDepotTest1Fallback();
+      restants = [test1Local];
+      ecrireDepotsLocalStorage(restants);
+      setDepots(restants);
+    }
+
+    const cible = restants[0];
+    if (cible) {
+      setRepoId(cible.repo_id);
+      setTreeData(null);
+      setProjetCharge(null);
+      setNomArchive(cible.nom);
+      setAfficherResultatsProjet(false);
+    } else {
+      setRepoId("");
+      setTreeData(null);
+      setProjetCharge(null);
+      setNomArchive(null);
+      setAfficherResultatsProjet(false);
+    }
 
     afficherNotification(
       "succes",
@@ -2177,10 +2471,12 @@ export default function Home() {
 
       setEtapeUpload(3);
       setRepoId(data.repo_id);
-      setDepots((prev) => [
+      const depotsMaj = [
         nouveauDepot,
-        ...prev.filter((d) => d.repo_id !== data.repo_id),
-      ]);
+        ...depots.filter((d) => d.repo_id !== data.repo_id),
+      ];
+      ecrireDepotsLocalStorage(depotsMaj);
+      setDepots(depotsMaj);
       setProjetCharge(data);
       setAfficherResultatsProjet(true);
       setSourceActive(null);
@@ -2657,6 +2953,10 @@ export default function Home() {
                 const estActif = depot.repo_id === repoId;
                 const nbQ = (historiques[depot.repo_id] ?? []).length;
                 const enEdition = depotEnRenommage === depot.repo_id;
+                const aErreurConsistance = aErreurConsistanceDepot(depot);
+                const messageConsistance = aErreurConsistance
+                  ? obtenirMessageConsistanceDepot(depot)
+                  : "";
 
                 return (
                   <div
@@ -2736,6 +3036,32 @@ export default function Home() {
                             </span>
                           </div>
                         </button>
+
+                        {aErreurConsistance && (
+                          <div className="mt-2 rounded-lg border border-amber-500/40 bg-amber-950/30 p-2 text-[11px] text-amber-200">
+                            <p className="break-words leading-snug">
+                              {messageConsistance}
+                            </p>
+                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleReessayerDepot(depot)}
+                                className="rounded-md border border-amber-400/50 bg-amber-500/20 px-2 py-1 text-[10px] font-medium text-amber-100 transition hover:bg-amber-500/30"
+                              >
+                                Réessayer
+                              </button>
+                              {depot.repo_id !== "test1" && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => demanderSupprimerDepot(depot, e)}
+                                  className="rounded-md border border-red-500/40 bg-red-950/50 px-2 py-1 text-[10px] font-medium text-red-200 transition hover:bg-red-900/60"
+                                >
+                                  Supprimer
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
 
                         <div className="mt-2.5 flex items-center justify-end gap-1 border-t border-slate-800/80 pt-2">
                           <button
