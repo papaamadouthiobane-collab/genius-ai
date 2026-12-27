@@ -7,6 +7,11 @@ import os
 import re
 from pathlib import Path
 
+from interface.test_engine.cache import (
+    compute_repo_fingerprint,
+    get_cached_inspection,
+    set_cached_inspection,
+)
 from interface.test_engine.models import ExecutionPlan, ProjectInspection
 from interface.test_engine.security import scan_dangerous_patterns
 
@@ -257,7 +262,7 @@ def _build_plans(
         file_uses_unittest = _detect_test_files_using_unittest(root, py_tests)
 
         if uses_pytest or file_uses_pytest:
-            cmd = ["python", "-m", "pytest", "-v", "--no-header"]
+            cmd = ["python", "-m", "pytest", "-v", "--no-header", "--durations=5"]
             if gen_py:
                 cmd.append("/workspace/.genius_generated_tests")
             plans.append(
@@ -382,8 +387,21 @@ def inspect_project(
     repo_dir: Path,
     project_name: str | None = None,
     generated_dir: Path | None = None,
+    *,
+    include_security_scan: bool = True,
+    use_cache: bool = True,
 ) -> ProjectInspection:
-    """Inspecte réellement le dépôt pour identifier langages, frameworks, configs, dépendances et tests."""
+    """Inspecte réellement le dépôt (avec cache invalidé dès qu'un fichier change)."""
+    fingerprint = compute_repo_fingerprint(repo_dir, generated_dir) if (use_cache and repo_dir.is_dir()) else ""
+    if use_cache and fingerprint:
+        cached = get_cached_inspection(
+            repo_id,
+            fingerprint,
+            include_security_scan=include_security_scan,
+        )
+        if cached is not None:
+            return cached
+
     inspection = ProjectInspection(
         repo_id=repo_id,
         project_name=project_name or repo_dir.name or repo_id,
@@ -509,11 +527,20 @@ def inspect_project(
     inspection.execution_plan = plans[0] if plans else None
     inspection.alternative_plans = plans[1:]
     inspection.warnings.extend(plan_warnings)
-    inspection.security_findings = scan_dangerous_patterns(repo_dir)
+    if include_security_scan:
+        inspection.security_findings = scan_dangerous_patterns(repo_dir)
 
     if not inspection.has_tests:
         inspection.warnings.append(
             "Aucun fichier de test automatisé n'a été détecté dans ce projet."
+        )
+
+    if use_cache and fingerprint:
+        set_cached_inspection(
+            repo_id,
+            fingerprint,
+            include_security_scan=include_security_scan,
+            inspection=inspection,
         )
 
     return inspection

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import re
 
-from interface.test_engine.models import ParsedTestMetrics
+from interface.test_engine.models import ParsedTestMetrics, SlowTestInfo
+
+# Seuil au-delà duquel un test individuel est signalé comme lent (en millisecondes)
+SLOW_TEST_THRESHOLD_MS = int(os.getenv("GENIUS_SLOW_TEST_MS", "500"))
 
 # Signatures fiables de dépendances manquantes ou d'erreurs de configuration
 MISSING_DEP_PATTERNS: list[tuple[re.Pattern[str], str]] = [
@@ -79,6 +83,12 @@ def _parse_pytest(combined: str, metrics: ParsedTestMetrics) -> None:
         if m_col:
             metrics.discovered = int(m_col.group(1))
 
+    # Extrait les durées réelles produites par `pytest --durations=5`
+    for m in re.finditer(r"^\s*(\d+(?:\.\d+)?)s\s+(call|setup|teardown)\s+(\S+)", combined, re.MULTILINE):
+        dur_ms = int(round(float(m.group(1)) * 1000))
+        if dur_ms >= SLOW_TEST_THRESHOLD_MS:
+            metrics.slow_tests.append(SlowTestInfo(name=m.group(3).strip(), duration_ms=dur_ms, phase=m.group(2)))
+
 
 def _parse_unittest(combined: str, metrics: ParsedTestMetrics) -> None:
     m_ran = re.search(r"Ran\s+(\d+)\s+tests?\s+in\s+", combined)
@@ -152,6 +162,12 @@ def _parse_jest_or_vitest(combined: str, metrics: ParsedTestMetrics) -> None:
         if len(name) < 120 and name not in metrics.failed_cases:
             metrics.failed_cases.append(name)
 
+    # Extrait les tests lents Jest/Vitest (ex: "✓ long test (1240 ms)")
+    for m in re.finditer(r"^\s*[✓✔×]\s+(.+?)\s+\((\d+)\s*ms\)\s*$", combined, re.MULTILINE):
+        dur_ms = int(m.group(2))
+        if dur_ms >= SLOW_TEST_THRESHOLD_MS:
+            metrics.slow_tests.append(SlowTestInfo(name=m.group(1).strip(), duration_ms=dur_ms))
+
 
 def _parse_node_test(combined: str, metrics: ParsedTestMetrics) -> None:
     # Format TAP / spec Node.js (v18+) : "# tests 3", "ℹ pass 2", "ℹ fail 1", "ℹ skipped 0"
@@ -173,6 +189,12 @@ def _parse_node_test(combined: str, metrics: ParsedTestMetrics) -> None:
         name = m.group(1).strip()
         if name not in metrics.failed_cases:
             metrics.failed_cases.append(name)
+
+    # Extrait les tests lents node:test (ex: "✔ long test (650.12ms)")
+    for m in re.finditer(r"^\s*[✔✖✓×]\s+(.+?)\s+\((\d+(?:\.\d+)?)\s*ms\)\s*$", combined, re.MULTILINE):
+        dur_ms = int(round(float(m.group(2))))
+        if dur_ms >= SLOW_TEST_THRESHOLD_MS:
+            metrics.slow_tests.append(SlowTestInfo(name=m.group(1).strip(), duration_ms=dur_ms))
 
 
 def _parse_phpunit_or_pest(combined: str, metrics: ParsedTestMetrics) -> None:
@@ -249,5 +271,14 @@ def parse_test_output(runner: str, stdout: str, stderr: str) -> ParsedTestMetric
             _parse_node_test(combined, metrics)
     elif runner in {"phpunit", "pest"}:
         _parse_phpunit_or_pest(combined, metrics)
+
+    # Trie et dédoublonne les tests lents par durée décroissante
+    if metrics.slow_tests:
+        seen: dict[str, SlowTestInfo] = {}
+        for st in metrics.slow_tests:
+            existing = seen.get(st.name)
+            if not existing or st.duration_ms > existing.duration_ms:
+                seen[st.name] = st
+        metrics.slow_tests = sorted(seen.values(), key=lambda x: -x.duration_ms)[:10]
 
     return metrics

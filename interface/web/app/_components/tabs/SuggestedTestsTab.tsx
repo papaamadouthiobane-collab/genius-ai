@@ -8,6 +8,7 @@ import {
   ResultatTestsParse,
   Source,
   StatutTestItem,
+  TestExecutionMode,
   TestGenerationProposal,
   TestRunRecord,
   ZoneATester,
@@ -27,9 +28,15 @@ interface SuggestedTestsTabProps {
   activeRun: TestRunRecord | null;
   runningTests: boolean;
   runProgressStep: string | null;
+  runInProgressCount?: number;
+  runElapsedMs?: number;
   erreurRun: string | null;
   onRefreshInspect: () => void;
-  onRunRealTests: (preferredRunner?: string) => void;
+  onRunRealTests: (
+    preferredRunner?: string,
+    mode?: TestExecutionMode,
+    allowCache?: boolean
+  ) => void;
   onSelectRun: (runId: string) => void;
   // Génération encadrée pour projets sans tests
   proposal: TestGenerationProposal | null;
@@ -155,6 +162,46 @@ const STATUS_META: Record<
     banner: "border-orange-500/40 bg-orange-500/10 text-orange-200",
   },
 };
+
+const EXECUTION_MODES: Array<{
+  id: TestExecutionMode;
+  label: string;
+  sousTitre: string;
+  description: string;
+  badge: string;
+  cardActif: string;
+}> = [
+  {
+    id: "fast",
+    label: "Rapide",
+    sousTitre: "Démonstration",
+    description: "Tests prioritaires uniquement, sans qualité ni IA (limites affichées).",
+    badge: "border-amber-500/45 bg-amber-500/15 text-amber-300",
+    cardActif: "border-amber-400/70 bg-amber-500/10",
+  },
+  {
+    id: "standard",
+    label: "Standard",
+    sousTitre: "Quotidien",
+    description: "Tests habituels + cohérence et contrôle qualité en parallèle.",
+    badge: "border-cyan-500/45 bg-cyan-500/15 text-cyan-200",
+    cardActif: "border-cyan-400/70 bg-cyan-500/10",
+  },
+  {
+    id: "complete",
+    label: "Complet",
+    sousTitre: "Approfondi",
+    description: "Tous les tests, scan sécurité, qualité et analyse IA Groq.",
+    badge: "border-emerald-500/45 bg-emerald-500/15 text-emerald-300",
+    cardActif: "border-emerald-400/70 bg-emerald-500/10",
+  },
+];
+
+function getModeMeta(mode?: string | null) {
+  return (
+    EXECUTION_MODES.find((m) => m.id === mode) ?? EXECUTION_MODES[1]
+  );
+}
 
 function formatDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "—";
@@ -380,6 +427,8 @@ export function SuggestedTestsTab({
   activeRun,
   runningTests,
   runProgressStep,
+  runInProgressCount = 0,
+  runElapsedMs = 0,
   erreurRun,
   onRefreshInspect,
   onRunRealTests,
@@ -404,6 +453,8 @@ export function SuggestedTestsTab({
 }: SuggestedTestsTabProps) {
   const [fichierCible, setFichierCible] = useState(fichiers[0] ?? "");
   const [selectedRunner, setSelectedRunner] = useState("");
+  const [executionMode, setExecutionMode] = useState<TestExecutionMode>("standard");
+  const [allowCache, setAllowCache] = useState(false);
   const [resultatsProjetOuverts, setResultatsProjetOuverts] = useState(false);
   const cibleActive = fichierCible || fichiers[0] || "";
 
@@ -412,10 +463,20 @@ export function SuggestedTestsTab({
     : [];
 
   const activeRunMeta = activeRun ? STATUS_META[activeRun.status] : null;
+  const activeRunModeMeta = activeRun ? getModeMeta(activeRun.execution?.mode) : null;
+  const activeExec = activeRun?.execution ?? null;
+  const skippedByMode = activeExec?.skipped_by_mode ?? 0;
+  const skippedFiles = activeExec?.skipped_test_files ?? [];
+  const modeLimitations = activeExec?.mode_limitations ?? [];
+  const slowTests = activeExec?.metrics?.slow_tests ?? [];
+  const timings = activeExec?.timings_ms ?? null;
   const displayedDiscovered = activeRun?.discovered ?? null;
   const displayedPassed = activeRun?.passed ?? 0;
   const displayedFailed = activeRun ? activeRun.failed + activeRun.errors : 0;
   const displayedSkipped = activeRun?.skipped ?? 0;
+  const displayedInProgress = runningTests
+    ? runInProgressCount || (activeRun?.status === "running" ? 1 : 0)
+    : 0;
 
   const nbSuggeresTotal =
     (resultat?.scenarios.length ?? 0) +
@@ -549,6 +610,51 @@ export function SuggestedTestsTab({
           </div>
         )}
 
+        {/* Sélecteur de mode d'exécution (Rapide / Standard / Complet) */}
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {EXECUTION_MODES.map((m) => {
+              const actif = executionMode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  disabled={runningTests}
+                  onClick={() => setExecutionMode(m.id)}
+                  className={`rounded-xl border p-3 text-left transition focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 disabled:opacity-60 ${
+                    actif
+                      ? m.cardActif
+                      : "border-slate-800 bg-slate-900/50 hover:border-slate-600"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-100">{m.label}</span>
+                    <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${m.badge}`}>
+                      {m.sousTitre}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-[11px] leading-snug text-slate-400">
+                    {m.description}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+
+          <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-slate-400 select-none">
+            <input
+              type="checkbox"
+              checked={allowCache}
+              disabled={runningTests}
+              onChange={(e) => setAllowCache(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-cyan-500 focus:ring-cyan-400/60"
+            />
+            <span>
+              Réutiliser le cache si aucun fichier n&apos;a changé (désactivé par défaut, toujours signalé)
+            </span>
+          </label>
+        </div>
+
         {/* Action principale : Lancer / Relancer les tests */}
         <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
           {availablePlans.length > 1 && (
@@ -569,7 +675,13 @@ export function SuggestedTestsTab({
           <button
             type="button"
             disabled={runningTests || !repoId || (!inspection?.has_tests && !chargementInspect)}
-            onClick={() => onRunRealTests(selectedRunner || availablePlans[0]?.runner)}
+            onClick={() =>
+              onRunRealTests(
+                selectedRunner || availablePlans[0]?.runner,
+                executionMode,
+                allowCache
+              )
+            }
             className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-blue-500 to-cyan-500 px-6 py-2.5 text-sm font-semibold text-white shadow-lg shadow-blue-500/20 transition hover:from-blue-400 hover:to-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {runningTests && (
@@ -579,8 +691,8 @@ export function SuggestedTestsTab({
               {runningTests
                 ? "Exécution en cours…"
                 : activeRun
-                  ? "Relancer les tests"
-                  : "Lancer les tests"}
+                  ? `Relancer (${getModeMeta(executionMode).label})`
+                  : `Lancer les tests (${getModeMeta(executionMode).label})`}
             </span>
           </button>
 
@@ -593,8 +705,10 @@ export function SuggestedTestsTab({
             >
               {testRuns.map((run) => (
                 <option key={run.id} value={run.id}>
+                  [{getModeMeta(run.execution?.mode).label}]{" "}
                   {new Date(run.created_at).toLocaleString("fr-FR")} —{" "}
                   {STATUS_META[run.status]?.label ?? run.status}
+                  {run.execution?.from_cache ? " (cache)" : ""}
                 </option>
               ))}
             </select>
@@ -603,9 +717,23 @@ export function SuggestedTestsTab({
 
         {/* État réel pendant l'exécution */}
         {runningTests && (
-          <div className="flex items-center gap-3 rounded-xl border border-cyan-500/35 bg-cyan-950/30 px-4 py-3 text-xs text-cyan-200">
-            <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
-            <span>{runProgressStep || "Exécution des tests en environnement isolé…"}</span>
+          <div className="space-y-1.5 rounded-xl border border-cyan-500/35 bg-cyan-950/30 px-4 py-3 text-xs text-cyan-200">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
+                <span>{runProgressStep || "Exécution des tests en environnement isolé…"}</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                {displayedInProgress > 0 && (
+                  <span className="rounded-full border border-cyan-500/40 bg-slate-950/60 px-2 py-0.5 text-cyan-200">
+                    {displayedInProgress} en cours
+                  </span>
+                )}
+                {runElapsedMs > 0 && (
+                  <span className="text-slate-300">{formatDuration(runElapsedMs)}</span>
+                )}
+              </div>
+            </div>
           </div>
         )}
 
@@ -712,6 +840,19 @@ export function SuggestedTestsTab({
                 <span className={`rounded-full border px-2.5 py-0.5 font-semibold ${activeRunMeta.badge}`}>
                   {activeRunMeta.label}
                 </span>
+                {activeRunModeMeta && (
+                  <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${activeRunModeMeta.badge}`}>
+                    Mode {activeRunModeMeta.label}
+                  </span>
+                )}
+                {activeExec?.from_cache && (
+                  <span className="rounded-full border border-slate-600 bg-slate-900/80 px-2.5 py-0.5 text-[10px] text-slate-200">
+                    Résultat issu du cache
+                    {activeExec.cached_at
+                      ? ` (${new Date(activeExec.cached_at).toLocaleTimeString("fr-FR")})`
+                      : ""}
+                  </span>
+                )}
                 {activeRun.sandbox_mode === "docker" && (
                   <span className="rounded-full border border-emerald-500/30 bg-slate-950/60 px-2 py-0.5 text-[10px] text-emerald-300">
                     Exécuté dans Docker (réseau désactivé)
@@ -729,8 +870,32 @@ export function SuggestedTestsTab({
               </span>
             </div>
 
+            {/* Avertissement transparent sur les limites du mode rapide / tests non exécutés */}
+            {(modeLimitations.length > 0 || skippedFiles.length > 0) && (
+              <div className="space-y-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-200">
+                <p className="font-semibold text-amber-300">
+                  Limites du mode {activeRunModeMeta?.label ?? activeExec?.mode}
+                  {skippedByMode > 0
+                    ? ` — ${skippedByMode} fichier(s) non exécuté(s) (non comptés comme réussis)`
+                    : ""}
+                </p>
+                {modeLimitations.length > 0 && (
+                  <ul className="list-disc space-y-0.5 pl-5 text-[11px]">
+                    {modeLimitations.map((lim, idx) => (
+                      <li key={`lim-${idx}`}>{lim}</li>
+                    ))}
+                  </ul>
+                )}
+                {skippedFiles.length > 0 && (
+                  <p className="break-all font-mono text-[11px] text-amber-100/90">
+                    Non exécutés : {skippedFiles.join(", ")}
+                  </p>
+                )}
+              </div>
+            )}
+
             {/* Cartes de compteurs réels */}
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
               <div className="rounded-xl border border-slate-700/70 bg-slate-900/70 p-3">
                 <p className="text-[11px] text-slate-400">Découverts</p>
                 <p className="mt-1 text-xl font-bold text-slate-100">
@@ -755,13 +920,52 @@ export function SuggestedTestsTab({
                   {displayedSkipped}
                 </p>
               </div>
-              <div className="col-span-2 rounded-xl border border-cyan-500/35 bg-slate-900/70 p-3 sm:col-span-1">
-                <p className="text-[11px] text-slate-400">Temps réel</p>
+              <div className="rounded-xl border border-blue-500/35 bg-slate-900/70 p-3">
+                <p className="text-[11px] text-slate-400">En cours</p>
+                <p className="mt-1 text-xl font-bold text-blue-300">
+                  {displayedInProgress}
+                </p>
+              </div>
+              <div className="rounded-xl border border-cyan-500/35 bg-slate-900/70 p-3">
+                <p className="text-[11px] text-slate-400">Durée totale</p>
                 <p className="mt-1 font-mono text-lg font-bold text-cyan-300">
-                  {formatDuration(activeRun.duration_ms)}
+                  {formatDuration(timings?.total_ms ?? activeRun.duration_ms)}
                 </p>
               </div>
             </div>
+
+            {/* Tests particulièrement lents identifiés dans la sortie réelle */}
+            {slowTests.length > 0 && (
+              <div className="rounded-xl border border-orange-500/35 bg-orange-500/10 p-3 text-xs text-orange-200">
+                <p className="font-semibold text-orange-300">
+                  Tests lents détectés ({slowTests.length})
+                </p>
+                <ul className="mt-1.5 space-y-1 font-mono text-[11px]">
+                  {slowTests.map((st, idx) => (
+                    <li key={`${st.name}-${idx}`} className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="min-w-0 break-all">{st.name}</span>
+                      <span className="shrink-0 text-orange-300">{formatDuration(st.duration_ms)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {/* Résumé qualité parallèle (modes Standard et Complet) */}
+            {activeExec?.quality_summary && activeExec.quality_summary.score_qualite !== null && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/60 px-3.5 py-2 text-xs text-slate-300">
+                <span>
+                  Vérification qualité exécutée en parallèle :{" "}
+                  <strong className="text-slate-100">
+                    {activeExec.quality_summary.nb_signaux ?? 0} signal(aux)
+                  </strong>{" "}
+                  sur {activeExec.quality_summary.nb_fichiers_analyses ?? 0} fichier(s).
+                </span>
+                <span className="font-mono font-semibold text-cyan-300">
+                  Score : {activeExec.quality_summary.score_qualite}/100
+                </span>
+              </div>
+            )}
 
             {/* Interprétation IA (Groq) strictement fondée sur les résultats réels */}
             {ai && (
@@ -823,6 +1027,11 @@ export function SuggestedTestsTab({
                     <span> · Image : {activeRun.docker_image}</span>
                   )}
                 </p>
+                {timings && (
+                  <p className="font-mono text-[11px] text-slate-400">
+                    Temps détaillés — inspection : {formatDuration(timings.inspection_ms ?? 0)} · exécution : {formatDuration(timings.execution_ms ?? 0)} · qualité : {formatDuration(timings.quality_ms ?? 0)} · IA : {formatDuration(timings.ai_ms ?? 0)} · total : {formatDuration(timings.total_ms ?? activeRun.duration_ms)}
+                  </p>
+                )}
                 {activeRun.stdout && (
                   <div>
                     <p className="mb-1 font-mono text-[10px] uppercase text-emerald-300">

@@ -5,6 +5,26 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+# Modes d'exécution officiels du moteur de tests GENIUS AI
+VALID_EXECUTION_MODES: tuple[str, ...] = ("fast", "standard", "complete")
+MODE_LABELS: dict[str, str] = {
+    "fast": "Rapide (Démonstration)",
+    "standard": "Standard",
+    "complete": "Complet",
+}
+
+
+@dataclass
+class SlowTestInfo:
+    """Test identifié comme particulièrement lent à partir des durées réelles du runner."""
+
+    name: str
+    duration_ms: int
+    phase: str = "call"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
 
 @dataclass
 class ExecutionPlan:
@@ -82,13 +102,16 @@ class ParsedTestMetrics:
     skipped: int = 0
     errors: int = 0
     failed_cases: list[str] = field(default_factory=list)
+    slow_tests: list[SlowTestInfo] = field(default_factory=list)
     missing_dependency: bool = False
     missing_dependency_detail: str | None = None
     config_error: bool = False
     parsed_reliably: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data["slow_tests"] = [t.to_dict() for t in self.slow_tests]
+        return data
 
 
 @dataclass
@@ -106,6 +129,18 @@ class ExecutionResult:
     timed_out: bool = False
     error_message: str | None = None
     metrics: ParsedTestMetrics = field(default_factory=ParsedTestMetrics)
+    mode: str = "standard"
+    selected_test_files: list[str] = field(default_factory=list)
+    skipped_test_files: list[str] = field(default_factory=list)
+    skipped_by_mode: int = 0
+    mode_limitations: list[str] = field(default_factory=list)
+    from_cache: bool = False
+    cached_from_run_id: str | None = None
+    cached_at: str | None = None
+    fingerprint: str | None = None
+    timings_ms: dict[str, int] = field(default_factory=dict)
+    quality_summary: dict[str, Any] | None = None
+    progress_steps: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)

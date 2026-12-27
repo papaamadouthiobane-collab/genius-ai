@@ -36,7 +36,11 @@ from interface.test_engine import (
     save_generated_tests,
     validate_zip_archive_bytes,
 )
-from interface.test_engine.service import get_generated_tests_dir
+from interface.test_engine.service import (
+    DEFAULT_TIMEOUT_BY_MODE,
+    get_generated_tests_dir,
+    normalize_execution_mode,
+)
 
 # Charge les variables d'environnement depuis .env (notamment GROQ_API_KEY)
 load_dotenv()
@@ -204,8 +208,10 @@ class RunTestsRequest(BaseModel):
     """Corps de requête pour lancer une session d'exécution réelle des tests."""
 
     runner: str | None = None
-    timeout_seconds: int = 30
-    use_ai_interpretation: bool = True
+    mode: str = "standard"  # fast | standard | complete
+    timeout_seconds: int | None = None
+    allow_cache: bool = False
+    use_ai_interpretation: bool | None = None
 
 
 class GenerateTestsRequest(BaseModel):
@@ -1026,11 +1032,32 @@ def _run_tests_worker(
     repo_dir: Path,
     project_name: str,
     preferred_runner: str | None,
+    mode: str,
     timeout_seconds: int,
-    use_ai_interpretation: bool,
+    allow_cache: bool,
+    use_ai_interpretation: bool | None,
 ) -> None:
-    """Exécute réellement les tests en arrière-plan et persiste résultats + interprétation Groq."""
-    storage.update_job(job_id, status="running", progress_step="Inspection et exécution des tests…")
+    """Exécute réellement les tests en arrière-plan et persiste résultats, timings et interprétation Groq."""
+    def _on_progress(step_label: str, in_progress: int, elapsed_ms: int) -> None:
+        storage.update_job(
+            job_id,
+            status="running",
+            progress_step=step_label,
+            payload={
+                "runner": preferred_runner,
+                "mode": mode,
+                "run_id": run_id,
+                "in_progress": in_progress,
+                "elapsed_ms": elapsed_ms,
+            },
+        )
+
+    storage.update_job(
+        job_id,
+        status="running",
+        progress_step=f"Initialisation du mode {mode}…",
+        payload={"runner": preferred_runner, "mode": mode, "run_id": run_id, "in_progress": 0, "elapsed_ms": 0},
+    )
     storage.update_test_run(run_id, status="running", runner=preferred_runner)
 
     try:
@@ -1039,8 +1066,12 @@ def _run_tests_worker(
             repo_dir=repo_dir,
             project_name=project_name,
             preferred_runner=preferred_runner,
+            mode=mode,
             timeout_seconds=timeout_seconds,
+            allow_cache=allow_cache,
             use_ai_interpretation=use_ai_interpretation,
+            on_progress=_on_progress,
+            run_id=run_id,
         )
         inspection = outcome["inspection"]
         execution = outcome["execution"]
@@ -1048,6 +1079,7 @@ def _run_tests_worker(
         metrics = execution.get("metrics") or {}
         exec_plan = inspection.get("execution_plan") or {}
         exec_status = str(execution.get("status", "execution_error"))
+        skipped_total = int(metrics.get("skipped") or 0) + int(execution.get("skipped_by_mode") or 0)
 
         saved_run = storage.update_test_run(
             run_id,
@@ -1057,11 +1089,11 @@ def _run_tests_worker(
             docker_image=execution.get("docker_image"),
             command=execution.get("command") or [],
             exit_code=execution.get("exit_code"),
-            duration_ms=int(execution.get("duration_ms") or 0),
+            duration_ms=int((execution.get("timings_ms") or {}).get("total_ms") or execution.get("duration_ms") or 0),
             discovered=metrics.get("discovered"),
             passed=int(metrics.get("passed") or 0),
             failed=int(metrics.get("failed") or 0),
-            skipped=int(metrics.get("skipped") or 0),
+            skipped=skipped_total,
             errors=int(metrics.get("errors") or 0),
             stdout=str(execution.get("stdout") or ""),
             stderr=str(execution.get("stderr") or ""),
@@ -1075,6 +1107,7 @@ def _run_tests_worker(
             job_id,
             status=job_status,
             progress_step="Terminé" if job_status == "completed" else (execution.get("error_message") or "Échec"),
+            payload={"runner": preferred_runner, "mode": mode, "run_id": run_id, "in_progress": 0},
             result={"run_id": run_id, "test_run": saved_run},
             error_message=None if job_status == "completed" else execution.get("error_message"),
         )
@@ -1131,9 +1164,11 @@ def start_repo_tests_run(
 
     opts = payload or RunTestsRequest()
     preferred_runner = (opts.runner or "").strip() or None
-    bounded_timeout = max(1, min(int(opts.timeout_seconds), 120))
+    mode = normalize_execution_mode(opts.mode)
+    default_timeout = DEFAULT_TIMEOUT_BY_MODE.get(mode, 30)
+    bounded_timeout = max(1, min(int(opts.timeout_seconds if opts.timeout_seconds is not None else default_timeout), 120))
 
-    req_key = storage.compute_request_key(repo_id, "test_run", preferred_runner or "auto")
+    req_key = storage.compute_request_key(repo_id, f"test_run:{mode}", preferred_runner or "auto")
     existing_job = storage.find_active_job_by_key(req_key, owner_id=owner)
     if existing_job:
         jpayload = existing_job.get("payload") or {}
@@ -1141,6 +1176,7 @@ def start_repo_tests_run(
             "job_id": existing_job["id"],
             "run_id": jpayload.get("run_id"),
             "status": existing_job["status"],
+            "mode": mode,
             "deduplicated": True,
         }
 
@@ -1150,8 +1186,8 @@ def start_repo_tests_run(
         owner_id=owner,
         request_key=req_key,
         status="pending",
-        progress_step="Préparation de l'environnement isolé…",
-        payload={"runner": preferred_runner},
+        progress_step=f"Préparation de l'environnement isolé ({mode})…",
+        payload={"runner": preferred_runner, "mode": mode, "in_progress": 0, "elapsed_ms": 0},
     )
     run = storage.create_test_run(
         repo_id=repo_id,
@@ -1163,8 +1199,8 @@ def start_repo_tests_run(
     storage.update_job(
         job["id"],
         status="pending",
-        progress_step="Préparation de l'environnement isolé…",
-        payload={"runner": preferred_runner, "run_id": run["id"]},
+        progress_step=f"Préparation de l'environnement isolé ({mode})…",
+        payload={"runner": preferred_runner, "mode": mode, "run_id": run["id"], "in_progress": 0, "elapsed_ms": 0},
     )
 
     project_name = project["nom"] if project else repo_id
@@ -1177,7 +1213,9 @@ def start_repo_tests_run(
             repo_dir,
             project_name,
             preferred_runner,
+            mode,
             bounded_timeout,
+            bool(opts.allow_cache),
             opts.use_ai_interpretation,
         ),
         daemon=True,
@@ -1189,6 +1227,7 @@ def start_repo_tests_run(
         "run_id": run["id"],
         "test_run": run,
         "status": "pending",
+        "mode": mode,
         "deduplicated": False,
     }
 

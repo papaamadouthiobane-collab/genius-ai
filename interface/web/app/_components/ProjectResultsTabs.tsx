@@ -17,6 +17,7 @@ import {
   ResultatTestsParse,
   Source,
   TestGenerationProposal,
+  TestExecutionMode,
   TestRunRecord,
   TreeResponse,
   calculerLangages,
@@ -116,6 +117,8 @@ export function ProjectResultsTabs({
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [runningTests, setRunningTests] = useState(false);
   const [runProgressStep, setRunProgressStep] = useState<string | null>(null);
+  const [runInProgressCount, setRunInProgressCount] = useState(0);
+  const [runElapsedMs, setRunElapsedMs] = useState(0);
   const [erreurRun, setErreurRun] = useState<string | null>(null);
   const [proposal, setProposal] = useState<TestGenerationProposal | null>(null);
   const [chargementProposal, setChargementProposal] = useState(false);
@@ -357,11 +360,13 @@ export function ProjectResultsTabs({
           const data = (await res.json()) as { job: PersistedJob };
           const job = data.job;
           setRunProgressStep(job.progress_step ?? "Exécution des tests en cours…");
+          setRunInProgressCount(Number(job.payload?.in_progress ?? 0) || 0);
+          setRunElapsedMs(Number(job.payload?.elapsed_ms ?? 0) || 0);
 
           if (job.status === "pending" || job.status === "running") {
             const timer = setTimeout(() => {
               void tick();
-            }, 900);
+            }, 700);
             pollingTimersRef.current.set(jobId, timer);
             return;
           }
@@ -369,6 +374,8 @@ export function ProjectResultsTabs({
           pollingTimersRef.current.delete(jobId);
           setRunningTests(false);
           setRunProgressStep(null);
+          setRunInProgressCount(0);
+          setRunElapsedMs(0);
 
           const runsRes = await fetch(
             `${apiUrl}/repo/${encodeURIComponent(depot.repo_id)}/tests/runs`
@@ -387,6 +394,8 @@ export function ProjectResultsTabs({
           pollingTimersRef.current.delete(jobId);
           setRunningTests(false);
           setRunProgressStep(null);
+          setRunInProgressCount(0);
+          setRunElapsedMs(0);
           setErreurRun(
             err instanceof Error ? err.message : "Erreur pendant le suivi de l'exécution."
           );
@@ -415,11 +424,17 @@ export function ProjectResultsTabs({
     suivreJobTestRun(job.id, runId);
   }, [activeJobs, suivreJobTestRun]);
 
-  const handleRunRealTests = async (preferredRunner?: string) => {
+  const handleRunRealTests = async (
+    preferredRunner?: string,
+    mode: TestExecutionMode = "standard",
+    allowCache = false
+  ) => {
     const repoActif = depot.repo_id;
     setRunningTests(true);
     setErreurRun(null);
-    setRunProgressStep("Démarrage de la session isolée…");
+    setRunInProgressCount(0);
+    setRunElapsedMs(0);
+    setRunProgressStep(`Démarrage de la session isolée (${mode})…`);
 
     try {
       const res = await fetch(
@@ -429,8 +444,9 @@ export function ProjectResultsTabs({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             runner: preferredRunner || null,
-            timeout_seconds: 30,
-            use_ai_interpretation: true,
+            mode,
+            allow_cache: allowCache,
+            use_ai_interpretation: mode === "complete" ? true : undefined,
           }),
         }
       );
@@ -960,9 +976,13 @@ export function ProjectResultsTabs({
             activeRun={activeRun}
             runningTests={runningTests}
             runProgressStep={runProgressStep}
+            runInProgressCount={runInProgressCount}
+            runElapsedMs={runElapsedMs}
             erreurRun={erreurRun}
             onRefreshInspect={() => void chargerInspectionEtRuns()}
-            onRunRealTests={(runner) => void handleRunRealTests(runner)}
+            onRunRealTests={(runner, mode, allowCache) =>
+              void handleRunRealTests(runner, mode, allowCache)
+            }
             onSelectRun={(id) => setSelectedRunId(id)}
             proposal={proposal}
             chargementProposal={chargementProposal}

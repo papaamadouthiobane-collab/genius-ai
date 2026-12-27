@@ -285,6 +285,55 @@ export interface AIInterpretationInfo {
   error_message?: string | null;
 }
 
+export type TestExecutionMode = "fast" | "standard" | "complete";
+
+export interface SlowTestInfo {
+  name: string;
+  duration_ms: number;
+  phase?: string;
+}
+
+export interface ExecutionTimingsInfo {
+  inspection_ms?: number;
+  execution_ms?: number;
+  quality_ms?: number;
+  ai_ms?: number;
+  total_ms?: number;
+  cache_lookup_ms?: number;
+}
+
+export interface ExecutionDetailsInfo {
+  mode?: TestExecutionMode;
+  selected_test_files?: string[];
+  skipped_test_files?: string[];
+  skipped_by_mode?: number;
+  mode_limitations?: string[];
+  from_cache?: boolean;
+  cached_from_run_id?: string | null;
+  cached_at?: string | null;
+  fingerprint?: string | null;
+  timings_ms?: ExecutionTimingsInfo;
+  quality_summary?: {
+    score_qualite?: number | null;
+    nb_signaux?: number;
+    nb_fichiers_analyses?: number;
+    fichiers_laisses_de_cote?: number;
+  } | null;
+  metrics?: {
+    discovered?: number | null;
+    passed?: number;
+    failed?: number;
+    skipped?: number;
+    errors?: number;
+    slow_tests?: SlowTestInfo[];
+  };
+  progress_steps?: Array<{
+    step: string;
+    elapsed_ms: number;
+    in_progress?: number;
+  }>;
+}
+
 export interface TestRunRecord {
   id: string;
   repo_id: string;
@@ -317,6 +366,7 @@ export interface TestRunRecord {
   stderr: string;
   error_message: string | null;
   inspection: ProjectInspectionInfo | null;
+  execution?: ExecutionDetailsInfo | null;
   ai_interpretation: AIInterpretationInfo | null;
   created_at: string;
   updated_at: string;

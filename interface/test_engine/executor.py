@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from interface.test_engine.cache import get_cached_docker_status, set_cached_docker_status
 from interface.test_engine.models import ExecutionPlan, ExecutionResult
 from interface.test_engine.parsers import parse_test_output
 from interface.test_engine.security import (
@@ -31,16 +32,23 @@ DEFAULT_DOCKER_PIDS = os.getenv("GENIUS_DOCKER_PIDS", "128")
 ALLOWED_EXECUTABLES: set[str] = {"python", "python3", "node", "npm", "npx", "php"}
 
 
-def check_docker_status() -> dict[str, Any]:
-    """Vérifie réellement si le CLI et le daemon Docker sont opérationnels."""
+def check_docker_status(*, force_refresh: bool = False) -> dict[str, Any]:
+    """Vérifie réellement si le CLI et le daemon Docker sont opérationnels (cache TTL court)."""
+    if not force_refresh:
+        cached = get_cached_docker_status()
+        if cached is not None:
+            return cached
+
     docker_bin = shutil.which("docker")
     if not docker_bin:
-        return {
+        status = {
             "installed": False,
             "available": False,
             "version": None,
             "error": "Docker n'est pas installé sur ce serveur.",
         }
+        set_cached_docker_status(status)
+        return status
 
     try:
         proc = subprocess.run(
@@ -51,33 +59,37 @@ def check_docker_status() -> dict[str, Any]:
             shell=False,
         )
         if proc.returncode == 0:
-            return {
+            status = {
                 "installed": True,
                 "available": True,
                 "version": proc.stdout.strip() or None,
                 "error": None,
             }
-        err_text = (proc.stderr or proc.stdout or "").strip()
-        return {
-            "installed": True,
-            "available": False,
-            "version": None,
-            "error": err_text or "Le daemon Docker n'est pas démarré.",
-        }
+        else:
+            err_text = (proc.stderr or proc.stdout or "").strip()
+            status = {
+                "installed": True,
+                "available": False,
+                "version": None,
+                "error": err_text or "Le daemon Docker n'est pas démarré.",
+            }
     except subprocess.TimeoutExpired:
-        return {
+        status = {
             "installed": True,
             "available": False,
             "version": None,
             "error": "Le daemon Docker ne répond pas (délai dépassé).",
         }
     except OSError as exc:
-        return {
+        status = {
             "installed": True,
             "available": False,
             "version": None,
             "error": f"Impossible d'exécuter la commande docker : {exc}",
         }
+
+    set_cached_docker_status(status)
+    return status
 
 
 def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
