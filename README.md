@@ -89,10 +89,4 @@ Des extraits du code importé peuvent être envoyés à Groq pour produire les r
 ## Projet de démonstration
 
 `demo-repo` est une application Laravel de gestion de produits.
-Origine : **[à compléter : lien du tutoriel utilisé]**
-
-## Équipe
-
-| Membre | Rôle |
-|---|---|
-| [à compléter] | [à compléter] |
+Origine : [https://github.com/allphptricks/laravel-10-crud.git]
