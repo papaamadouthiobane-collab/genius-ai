@@ -90,3 +90,12 @@ Des extraits du code importé peuvent être envoyés à Groq pour produire les r
 
 `demo-repo` est une application Laravel de gestion de produits.
 Origine : [https://github.com/allphptricks/laravel-10-crud.git]
+
+## Équipe
+
+| Membre | Rôle |
+|---|---|
+| Papa Amadou Thiobane | Capitaine, coordination, intégration finale |
+| Bintou Fofana | Interface web |
+| Oumou Kalsoum Camara | Indexeur et recherche |
+| Ezechiel Jhonson | Agent et API |

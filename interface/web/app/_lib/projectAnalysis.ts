@@ -72,6 +72,15 @@ export interface TestRunResult {
   duree_ms: number;
 }
 
+export interface JournalEtapeEnquete {
+  etape: number;
+  action: string;
+  detail: string;
+  statut: "ok" | "refusee" | "reformuler" | "erreur" | "termine";
+  observation: string;
+  duree_ms: number;
+}
+
 export interface PersistedJob {
   id: string;
   repo_id: string;

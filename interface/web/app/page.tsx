@@ -48,13 +48,6 @@ type ThemeMode = "dark" | "light";
 // Durée d'affichage du toast d'annulation après la suppression d'un traitement
 const DUREE_ANNULATION_MS = 6000;
 
-// Étapes affichées pendant l'analyse de l'agent
-const ETAPES_ANALYSE = [
-  "1. Recherche dans le dépôt…",
-  "2. Analyse des chunks…",
-  "3. Génération de la réponse…",
-];
-
 // Étapes affichées pendant l'upload et l'indexation d'un ZIP
 const ETAPES_UPLOAD = ["Envoi", "Extraction", "Indexation", "Prêt"];
 
@@ -234,16 +227,6 @@ function regrouperTraitementsParDate(
   return Array.from(groupes.values()).sort((a, b) => b.ordre - a.ordre);
 }
 
-// Liste des outils disponibles affichée en légende dans le footer
-const OUTILS_AGENT = [
-  "chercher_code",
-  "analyser_impact",
-  "analyser_erreur",
-  "suggerer_tests",
-  "expliquer_fonction",
-  "analyser_qualite",
-];
-
 // Styles visuels complets (badge, carte, titre, icône) selon l'outil utilisé par l'agent
 const STYLES_OUTILS: Record<
   string,
@@ -257,6 +240,15 @@ const STYLES_OUTILS: Record<
     etapeBadge: string;
   }
 > = {
+  enqueteur: {
+    titre: "Enquête vérifiée",
+    titreCouleur: "text-cyan-300",
+    carte: "border-cyan-500/40 border-l-4 border-l-cyan-400 bg-slate-900/80",
+    badge: "border-cyan-500/45 bg-cyan-500/15 text-cyan-200",
+    icone: "text-cyan-300",
+    iconeBox: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+    etapeBadge: "border-cyan-500/40 bg-cyan-500/15 text-cyan-200",
+  },
   chercher_code: {
     titre: "Réponse de l'agent",
     titreCouleur: "text-cyan-400",
@@ -320,17 +312,6 @@ interface UploadResponse {
   nb_chunks: number;
   project?: DepotInfo;
   job_id?: string;
-}
-
-// Compte combien de sources retournées sont réellement citées dans la réponse
-function compterSourcesCitees(reponse: string, sources: Source[]): number {
-  if (!reponse || sources.length === 0) return 0;
-  const texte = reponse.toLowerCase();
-  return sources.filter((source) => {
-    const chemin = source.file.toLowerCase();
-    const nomFichier = chemin.split("/").pop() ?? chemin;
-    return texte.includes(chemin) || (nomFichier.length > 0 && texte.includes(nomFichier));
-  }).length;
 }
 
 // Rend le texte en ligne avec gestion du gras (**...**) et du code (`...`)
@@ -733,25 +714,6 @@ function IconeCheck({ className = "h-4 w-4" }: { className?: string }) {
       aria-hidden="true"
     >
       <polyline points="20 6 9 17 4 12" />
-    </svg>
-  );
-}
-
-// Icône SVG engrenage pour le badge de l'outil utilisé
-function IconeOutil({ className = "h-3.5 w-3.5" }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.8}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={className}
-      aria-hidden="true"
-    >
-      <circle cx="12" cy="12" r="3" />
-      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
     </svg>
   );
 }
@@ -1177,7 +1139,6 @@ export default function Home() {
   const [copieEffectuee, setCopieEffectuee] = useState(false);
   const [idCopieActif, setIdCopieActif] = useState<string | null>(null);
   const [chargement, setChargement] = useState(false);
-  const [etapeAnalyse, setEtapeAnalyse] = useState(0);
   const [erreur, setErreur] = useState<string | null>(null);
 
   // État du panneau latéral d'aperçu de fichier
@@ -1283,7 +1244,7 @@ export default function Home() {
           if (job.status === "pending" || job.status === "running") {
             const timer = setTimeout(() => {
               void tick();
-            }, 900);
+            }, 650);
             chatPollTimersRef.current.set(jobId, timer);
             return;
           }
@@ -1572,19 +1533,6 @@ export default function Home() {
     }
   }, [afficherResultatsProjet, stockageCharge]);
 
-  // Fait progresser visuellement les 3 étapes de l'agent pendant l'appel API
-  useEffect(() => {
-    if (!chargement) return;
-
-    const timerEtape2 = setTimeout(() => setEtapeAnalyse(1), 800);
-    const timerEtape3 = setTimeout(() => setEtapeAnalyse(2), 1900);
-
-    return () => {
-      clearTimeout(timerEtape2);
-      clearTimeout(timerEtape3);
-    };
-  }, [chargement]);
-
   // Fait progresser visuellement les étapes Envoi → Extraction → Indexation pendant l'upload
   useEffect(() => {
     if (!uploadEnCours) return;
@@ -1634,7 +1582,6 @@ export default function Home() {
     const texteReponse = message?.reponse ?? reponse;
     if (!texteReponse) return;
 
-    const outil = message?.outil ?? outilUtilise ?? "chercher_code";
     const listeSources = message?.sources ?? sources;
     const texteQuestion = message?.question ?? "";
     const depot = depots.find((d) => d.repo_id === repoId);
@@ -1648,7 +1595,6 @@ export default function Home() {
       "GENIUS AI — Export de réponse",
       `Dépôt : ${depot?.nom ?? repoId} (${repoId})`,
       `Date : ${new Date().toLocaleString("fr-FR")}`,
-      `Outil : ${outil}`,
       texteQuestion ? `\nQuestion :\n${texteQuestion}` : "",
       `\nRéponse :\n${texteReponse}`,
       `\nSources :\n${lignesSources}`,
@@ -1672,7 +1618,6 @@ export default function Home() {
           : "  - Aucune source citée";
       return [
         `=== Échange ${idx + 1} (${formaterDateCourte(msg.date)}) ===`,
-        `Outil : ${msg.outil ?? "chercher_code"}`,
         `Question : ${msg.question}`,
         `\nRéponse :\n${msg.reponse}`,
         `\nSources :\n${lignesSources}`,
@@ -2096,7 +2041,6 @@ export default function Home() {
     const repoCible = repoId;
     setTraitementSelectionneId(null);
     setChargement(true);
-    setEtapeAnalyse(0);
     setErreur(null);
     setCopieEffectuee(false);
     setQuestion("");
@@ -2332,8 +2276,6 @@ export default function Home() {
   };
 
   const lignes = contenuFichier.split(/\r?\n/);
-  const nbExtraits = sources.length;
-  const nbSourcesCitees = reponse ? compterSourcesCitees(reponse, sources) : 0;
   const depotActif = depots.find((d) => d.repo_id === repoId) ?? {
     repo_id: repoId,
     nom: repoId,
@@ -3251,60 +3193,12 @@ export default function Home() {
           </form>
         </section>
 
-        {/* Progression simulée en 3 étapes + spinner à 3 points pendant l'analyse */}
+        {/* Indicateur de chargement discret pendant l'attente */}
         {chargement && (
-          <section className="animate-fade-in-up mt-6 rounded-2xl border border-cyan-500/30 bg-slate-900/65 p-6 shadow-2xl backdrop-blur-xl">
-            <div className="mb-5 flex items-center gap-3">
-              <div className="flex items-center gap-1.5" aria-hidden="true">
-                <span
-                  className="genius-dot h-2.5 w-2.5 rounded-full bg-blue-400"
-                  style={{ animationDelay: "0ms" }}
-                />
-                <span
-                  className="genius-dot h-2.5 w-2.5 rounded-full bg-cyan-400"
-                  style={{ animationDelay: "180ms" }}
-                />
-                <span
-                  className="genius-dot h-2.5 w-2.5 rounded-full bg-blue-300"
-                  style={{ animationDelay: "360ms" }}
-                />
-              </div>
-              <span className="text-sm font-medium text-cyan-200">
-                L&apos;agent explore le dépôt...
-              </span>
-            </div>
-
-            <ol className="space-y-2.5 text-sm">
-              {ETAPES_ANALYSE.map((label, idx) => {
-                const terminee = idx < etapeAnalyse;
-                const enCours = idx === etapeAnalyse;
-
-                return (
-                  <li
-                    key={label}
-                    className={`flex items-center gap-3 rounded-xl border px-3.5 py-2.5 transition-all duration-300 ${
-                      terminee
-                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                        : enCours
-                          ? "border-cyan-500/40 bg-cyan-500/10 text-cyan-200"
-                          : "border-slate-800 bg-slate-950/40 text-slate-500"
-                    }`}
-                  >
-                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full">
-                      {terminee ? (
-                        <IconeCheck className="h-4 w-4 text-emerald-400" />
-                      ) : enCours ? (
-                        <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-cyan-400" />
-                      ) : (
-                        <span className="h-2 w-2 rounded-full bg-slate-600" />
-                      )}
-                    </span>
-                    <span>{label}</span>
-                  </li>
-                );
-              })}
-            </ol>
-          </section>
+          <div className="animate-fade-in-up mt-6 flex items-center gap-3 rounded-2xl border border-cyan-500/30 bg-slate-900/65 px-5 py-4 shadow-xl backdrop-blur-xl">
+            <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" aria-hidden="true" />
+            <span className="text-sm text-slate-200">Analyse en cours…</span>
+          </div>
         )}
 
         {/* Message d'erreur */}
@@ -3415,13 +3309,8 @@ export default function Home() {
                       </div>
                       <div>
                         <h2 className={`text-[18px] font-bold ${styleOutilSel.titreCouleur}`}>
-                          {styleOutilSel.titre}
+                          Réponse de l&apos;agent
                         </h2>
-                        {traitementSelectionne.outil && (
-                          <span className="font-mono text-[11px] text-slate-400">
-                            Outil : {traitementSelectionne.outil}
-                          </span>
-                        )}
                       </div>
                     </div>
 
@@ -3551,15 +3440,8 @@ export default function Home() {
                     <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-slate-700/50 pb-3">
                       <div className="flex items-center gap-2.5">
                         <span className={`text-sm font-bold ${styleMsg.titreCouleur}`}>
-                          {styleMsg.titre}
+                          Réponse de l&apos;agent
                         </span>
-                        {msg.outil && (
-                          <span
-                            className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${styleMsg.badge}`}
-                          >
-                            {msg.outil}
-                          </span>
-                        )}
                       </div>
 
                       <div className="flex items-center gap-2">
@@ -3652,32 +3534,7 @@ export default function Home() {
               </div>
             )}
 
-            {/* Résumé métrique et outil utilisé au-dessus de la réponse */}
-            <div className="flex flex-wrap items-center gap-2 px-1 text-xs font-medium text-slate-400">
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-700/60 bg-slate-900/60 px-3 py-1 backdrop-blur-md">
-                <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
-                {nbExtraits} extrait{nbExtraits > 1 ? "s" : ""} analysé
-                {nbExtraits > 1 ? "s" : ""} · {nbSourcesCitees} source
-                {nbSourcesCitees > 1 ? "s" : ""} citée
-                {nbSourcesCitees > 1 ? "s" : ""}
-              </span>
-              {outilUtilise && (() => {
-                const styleOutil =
-                  STYLES_OUTILS[outilUtilise] ?? STYLES_OUTILS.chercher_code;
-                return (
-                  <span
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-[11px] font-medium backdrop-blur-md ${styleOutil.badge}`}
-                  >
-                    <IconeOutil
-                      className={`h-3.5 w-3.5 shrink-0 ${styleOutil.icone}`}
-                    />
-                    <span>Outil : {outilUtilise}</span>
-                  </span>
-                );
-              })()}
-            </div>
-
-            {/* Card réponse stylisée selon l'outil utilisé */}
+            {/* Card réponse (sans détail d'exécution : uniquement la réponse et ses sources cliquables) */}
             {(() => {
               const styleOutil =
                 (outilUtilise && STYLES_OUTILS[outilUtilise]) ||
@@ -3699,7 +3556,7 @@ export default function Home() {
                         )}
                       </div>
                       <h2 className={`text-[18px] font-bold ${styleOutil.titreCouleur}`}>
-                        {styleOutil.titre}
+                        Réponse de l&apos;agent
                       </h2>
                     </div>
 
@@ -3847,21 +3704,11 @@ export default function Home() {
           </div>
         )}
 
-        {/* 5. Footer discret avec légende des outils de l'agent */}
+        {/* 5. Footer discret */}
         <footer className="mt-auto space-y-2 pt-12 text-center text-xs text-slate-500">
           <div aria-hidden="true" className="gold-hairline mx-auto mb-3 h-px w-32 rounded-full" />
           <p className="font-medium text-slate-400">
             <span className="gold-text">GENIUS AI</span> — Hackathon Agents IA ISI 2026
-          </p>
-          <p className="font-mono text-[11px] text-slate-500/90">
-            {OUTILS_AGENT.map((outil, index) => (
-              <span key={outil}>
-                {index > 0 && <span className="mx-1.5 text-slate-600">·</span>}
-                <span className={outilUtilise === outil ? "text-cyan-400" : undefined}>
-                  {outil}
-                </span>
-              </span>
-            ))}
           </p>
         </footer>
       </div>

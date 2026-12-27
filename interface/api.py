@@ -256,19 +256,56 @@ def _build_analysis_prompt(analysis_type: str, target: str | None, question: str
     return cible
 
 
+def _resolve_existing_repo_dir(repo_id: str, owner: str) -> Path:
+    """Résout le dossier réel d'un projet existant, ou lève 404 sans jamais utiliser demo-repo par défaut."""
+    _assert_repo_accessible(repo_id, owner)
+    racine_courante = Path(".").resolve()
+    candidat = (racine_courante / f"demo-repo-{repo_id}").resolve()
+    if candidat.parent == racine_courante and candidat.is_dir():
+        return candidat
+
+    # Autorise uniquement un projet explicitement enregistré dans SQLite (ex. demo-repo si enregistré comme test1)
+    project = storage.get_project(repo_id, owner_id=owner)
+    if project:
+        raw_path = project.get("repo_path")
+        if not raw_path:
+            # Récupère repo_path depuis storage si non inclus dans _serialize_project
+            resolu = storage.resolve_repo_dir(repo_id)
+            if resolu.is_dir():
+                return resolu
+        elif Path(str(raw_path)).is_dir():
+            return Path(str(raw_path)).resolve()
+
+    raise HTTPException(
+        status_code=404,
+        detail=f"Projet '{repo_id}' introuvable sur le serveur.",
+    )
+
+
 def _run_chat_worker(
     job_id: str,
     conversation_id: str,
     repo_id: str,
     question: str,
     owner_id: str,
+    repo_dir: Path | None = None,
 ) -> None:
-    """Exécute un appel agent en arrière-plan et persiste le résultat dans SQLite."""
-    storage.update_job(job_id, status="running", progress_step="Analyse en cours…")
+    """Exécute la réponse rapide (1 outil, 1 appel Groq max) et persiste le résultat dans SQLite."""
+    storage.update_job(
+        job_id,
+        status="running",
+        progress_step="Analyse en cours…",
+        payload={"question": question, "conversation_id": conversation_id},
+    )
     storage.update_conversation(conversation_id, status="running")
 
     try:
-        resultat = repondre(repo_id, question)
+        resultat = repondre(
+            repo_id,
+            question,
+            mode_enquete=False,
+            repo_dir_override=repo_dir,
+        )
         if not isinstance(resultat, dict):
             raise RuntimeError("Réponse invalide retournée par l'agent.")
 
@@ -288,6 +325,10 @@ def _run_chat_worker(
             job_id,
             status="completed",
             progress_step="Terminé",
+            payload={
+                "question": question,
+                "conversation_id": conversation_id,
+            },
             result={
                 "conversation_id": conversation_id,
                 "conversation": conv,
@@ -319,6 +360,7 @@ def _run_analysis_worker(
     repo_id: str,
     analysis_type: str,
     prompt: str,
+    repo_dir: Path | None = None,
 ) -> None:
     """Exécute une analyse d'onglet en arrière-plan et persiste le résultat structuré."""
     storage.update_job(job_id, status="running", progress_step="Analyse en cours…")
@@ -328,7 +370,7 @@ def _run_analysis_worker(
         if analysis_type == "quality":
             resultat = _construire_rapport_qualite(repo_id, prompt)
         else:
-            resultat = repondre(repo_id, prompt)
+            resultat = repondre(repo_id, prompt, mode_enquete=False, repo_dir_override=repo_dir)
         if not isinstance(resultat, dict):
             raise RuntimeError("Réponse invalide retournée par l'agent.")
 
@@ -741,7 +783,7 @@ def chat(
             detail="Les champs 'repo_id' et 'question' sont obligatoires et non vides.",
         )
 
-    _assert_repo_accessible(repo_id, owner)
+    repo_dir = _resolve_existing_repo_dir(repo_id, owner)
 
     conv = storage.create_conversation(
         repo_id=repo_id,
@@ -751,7 +793,7 @@ def chat(
     )
 
     try:
-        resultat = repondre(repo_id, question)
+        resultat = repondre(repo_id, question, repo_dir_override=repo_dir)
     except Exception:
         logger.exception("Erreur lors de l'appel à repondre() pour repo_id=%s", repo_id)
         err_msg = "Une erreur interne est survenue lors de l'exécution de l'agent."
@@ -763,9 +805,15 @@ def chat(
         storage.update_conversation(conv["id"], status="failed", error_message=err_msg)
         raise HTTPException(status_code=500, detail=err_msg)
 
+    if resultat.get("status") == "not_found":
+        storage.update_conversation(conv["id"], status="failed", error_message="Projet introuvable.")
+        raise HTTPException(status_code=404, detail=f"Projet '{repo_id}' introuvable sur le serveur.")
+
     sources = _normalize_sources(resultat.get("sources"))
     reponse_txt = str(resultat.get("reponse", ""))
     outil = str(resultat.get("outil", "chercher_code"))
+    journal = resultat.get("journal") if isinstance(resultat.get("journal"), list) else []
+    preuves = resultat.get("preuves") if isinstance(resultat.get("preuves"), list) else []
 
     storage.update_conversation(
         conv["id"],
@@ -780,6 +828,8 @@ def chat(
         "reponse": reponse_txt,
         "sources": sources,
         "outil": outil,
+        "journal": journal,
+        "preuves": preuves,
     }
 
 
@@ -799,9 +849,7 @@ def chat_async(
             detail="Les champs 'repo_id' et 'question' sont obligatoires et non vides.",
         )
 
-    _assert_repo_accessible(repo_id, owner)
-
-    storage.ensure_project_exists(repo_id, owner_id=owner)
+    repo_dir = _resolve_existing_repo_dir(repo_id, owner)
 
     req_key = storage.compute_request_key(repo_id, "chat", question)
     existing_job = storage.find_active_job_by_key(req_key, owner_id=owner)
@@ -821,7 +869,7 @@ def chat_async(
         request_key=req_key,
         status="pending",
         progress_step="En attente…",
-        payload={"question": question},
+        payload={"question": question, "journal": []},
     )
     conv = storage.create_conversation(
         repo_id=repo_id,
@@ -835,12 +883,12 @@ def chat_async(
         job["id"],
         status="pending",
         progress_step="En attente…",
-        payload={"question": question, "conversation_id": conv["id"]},
+        payload={"question": question, "conversation_id": conv["id"], "journal": []},
     )
 
     thread = threading.Thread(
         target=_run_chat_worker,
-        args=(job["id"], conv["id"], repo_id, question, owner),
+        args=(job["id"], conv["id"], repo_id, question, owner, repo_dir),
         daemon=True,
     )
     thread.start()
@@ -862,7 +910,7 @@ def start_analysis_async(
 ) -> dict[str, Any]:
     """Lance une analyse d'onglet persistée en arrière-plan (avec déduplication)."""
     owner = storage.normalize_owner_id(x_owner_id)
-    _assert_repo_accessible(repo_id, owner)
+    repo_dir = _resolve_existing_repo_dir(repo_id, owner)
 
     analysis_type = payload.analysis_type.strip()
     if analysis_type not in ALLOWED_ANALYSIS_TYPES:
@@ -870,8 +918,6 @@ def start_analysis_async(
             status_code=400,
             detail=f"Type d'analyse invalide. Valeurs autorisées : {', '.join(sorted(ALLOWED_ANALYSIS_TYPES))}.",
         )
-
-    storage.ensure_project_exists(repo_id, owner_id=owner)
 
     target = (payload.target or "").strip() or None
     prompt = _build_analysis_prompt(analysis_type, target, payload.question)
@@ -922,7 +968,7 @@ def start_analysis_async(
 
     thread = threading.Thread(
         target=_run_analysis_worker,
-        args=(job["id"], analysis["id"], repo_id, analysis_type, prompt),
+        args=(job["id"], analysis["id"], repo_id, analysis_type, prompt, repo_dir),
         daemon=True,
     )
     thread.start()
@@ -1398,12 +1444,7 @@ def get_repo_file(
             detail="Accès interdit aux fichiers d'environnement sensibles.",
         )
 
-    dossier_upload = Path(f"demo-repo-{repo_id}")
-    racine_demo = (
-        dossier_upload.resolve()
-        if dossier_upload.is_dir()
-        else DOSSIER_DEMO_REPO.resolve()
-    )
+    racine_demo = _resolve_existing_repo_dir(repo_id, owner)
     chemin_fichier = (racine_demo / chemin_relatif).resolve()
     if not chemin_fichier.is_relative_to(racine_demo):
         raise HTTPException(

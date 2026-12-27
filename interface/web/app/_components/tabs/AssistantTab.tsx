@@ -64,10 +64,6 @@ export function AssistantTab({
           Contexte actif :{" "}
           <strong className="font-mono text-cyan-300">{repoNom}</strong> ({repoId})
         </span>
-        <span className="text-[11px] text-slate-400">
-          Note : chaque message est envoyé via <code className="font-mono">POST /chat</code>{" "}
-          (mémoire de fil conservée côté client).
-        </span>
       </div>
 
       {/* Raccourcis d'intention */}
@@ -126,11 +122,6 @@ export function AssistantTab({
                     <span className="text-[11px] font-semibold text-cyan-300">
                       GENIUS AI
                     </span>
-                    {msg.outil && (
-                      <span className="rounded-full border border-slate-700 bg-slate-950/70 px-2 py-0.5 font-mono text-[10px] text-slate-300">
-                        {msg.outil}
-                      </span>
-                    )}
                   </div>
                   <div className="text-xs leading-6">{renderMarkdown(msg.reponse)}</div>
                   {msg.sources.length > 0 && (

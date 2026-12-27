@@ -5,18 +5,37 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import unicodedata
 from pathlib import Path
+from typing import Any, Callable
 
 from dotenv import load_dotenv
 from groq import Groq
 
+from agent.prompts import PROMPT_SYSTEME_ENQUETEUR
 from agent.tools.error import analyser_erreur
 from agent.tools.explain import expliquer_fonction
 from agent.tools.impact import analyser_impact
 from agent.tools.quality import analyser_qualite
 from agent.tools.search import chercher_code
-from agent.tools.tests import _extraire_methodes, _est_tout_fichier_env, suggerer_tests
+from agent.tools.tests import (
+    _est_tout_fichier_env,
+    _extraire_bloc_methode,
+    _extraire_methodes,
+    _lire_code_fichier_complet,
+    suggerer_tests,
+)
+
+# Équivalents anglais simples pour enrichir les recherches posées en français (sans appel Groq)
+EQUIVALENTS_FR_EN: dict[str, tuple[str, ...]] = {
+    "ajouter": ("store", "create"),
+    "ajout": ("store", "create"),
+    "modifier": ("update", "edit"),
+    "modification": ("update", "edit"),
+    "supprimer": ("destroy", "delete"),
+    "suppression": ("destroy", "delete"),
+}
 
 # Modèle Groq utilisé pour générer les réponses à partir des extraits trouvés
 MODELE_GROQ = "openai/gpt-oss-120b"
@@ -35,6 +54,12 @@ IGNORED_DIRS: set[str] = {
     "venv",
     "__pycache__",
 }
+
+# Configuration de l'enquêteur (boucle d'actions JSON vérifiées)
+MAX_ETAPES_ENQUETE = 6
+ACTIONS_ENQUETE_AUTORISEES: set[str] = {"chercher", "lire", "impact", "conclure"}
+MAX_LIGNES_LECTURE = 120
+MAX_CHARS_OBSERVATION = 5000
 
 # Prompt système imposant un ancrage strict dans les extraits fournis
 PROMPT_SYSTEME = """Tu es GENIUS AI, un assistant technique spécialisé dans l'analyse de code.
@@ -1020,18 +1045,21 @@ def _traiter_qualite(repo_id: str, question: str) -> dict:
 
 
 def _traiter_explication(repo_id: str, question: str) -> dict:
-    """Exécute expliquer_fonction puis synthétise l'explication avec Groq."""
+    """Exécute expliquer_fonction (complété par la reconnaissance directe de fichier/fonction) puis 1 appel Groq."""
+    racine = _resoudre_dossier_repo_strict(repo_id)
     nom_fonction = _extraire_nom_fonction(question)
+    extraits_cites = _extraire_extraits_cites_dans_question(repo_id, question, racine)
+
     if not nom_fonction:
-        # Si aucun nom de fonction n'est identifiable, on bascule sur une recherche sémantique
-        extraits = chercher_code(repo_id, question, k=NB_EXTRAITS)
+        extraits_sem = chercher_code(repo_id, _enrichir_requete_anglais(question), k=NB_EXTRAITS)
+        extraits = _fusionner_extraits(extraits_cites, extraits_sem, max_items=NB_EXTRAITS)
         if not extraits:
             return {
                 "reponse": "Je n'ai pas trouvé de fonction correspondante dans ce dépôt.",
                 "sources": [],
                 "outil": "expliquer_fonction",
             }
-        sources = _normaliser_sources(extraits)
+        sources = _filtrer_sources_existantes(racine, _normaliser_sources(extraits))
         contexte = _formater_extraits(extraits)
         message_utilisateur = (
             f"Question : {question.strip()}\n\n"
@@ -1044,8 +1072,18 @@ def _traiter_explication(repo_id: str, question: str) -> dict:
             "outil": "expliquer_fonction",
         }
 
-    resultat = expliquer_fonction(repo_id, nom_fonction)
-    extraits = resultat.get("extraits", [])
+    # Priorité au bloc exact lu localement (supporte aussi les fonctions fléchées JS/TS)
+    if extraits_cites:
+        extraits = extraits_cites
+        resultat = {
+            "fichier": extraits[0]["file"],
+            "start_line": extraits[0]["start_line"],
+            "end_line": extraits[0]["end_line"],
+            "code": extraits[0]["content"],
+        }
+    else:
+        resultat = expliquer_fonction(repo_id, nom_fonction)
+        extraits = resultat.get("extraits", [])
     if not extraits:
         return {
             "reponse": f"Je n'ai pas trouvé la définition de la fonction `{nom_fonction}()` dans ce dépôt.",
@@ -1053,7 +1091,7 @@ def _traiter_explication(repo_id: str, question: str) -> dict:
             "outil": "expliquer_fonction",
         }
 
-    sources = _normaliser_sources(extraits)
+    sources = _filtrer_sources_existantes(racine, _normaliser_sources(extraits))
     contexte = _formater_extraits(extraits)
     message_utilisateur = (
         f"Question : {question.strip()}\n"
@@ -1079,9 +1117,225 @@ def _traiter_explication(repo_id: str, question: str) -> dict:
     }
 
 
+def _enrichir_requete_anglais(question: str) -> str:
+    """Ajoute des équivalents anglais simples pour les verbes français courants (sans appel LLM)."""
+    tokens = set(re.findall(r"[a-z]+", _normaliser_texte(question)))
+    ajouts: list[str] = []
+    for mot_fr, eqs in EQUIVALENTS_FR_EN.items():
+        if mot_fr in tokens:
+            for eq in eqs:
+                if eq not in tokens and eq not in ajouts:
+                    ajouts.append(eq)
+    if not ajouts:
+        return question
+    return f"{question.strip()} {' '.join(ajouts)}"
+
+
+def _filtrer_sources_existantes(racine: Path | None, sources: list[dict]) -> list[dict]:
+    """Vérifie par le code que chaque fichier et plage de lignes cités existent réellement (hors .env)."""
+    if racine is None or not racine.is_dir():
+        return []
+
+    valides: list[dict] = []
+    cache_lignes: dict[str, int] = {}
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        fichier = _normaliser_chemin_relatif(str(src.get("file", "")))
+        if not fichier or _est_tout_fichier_env(fichier):
+            continue
+        if ".." in Path(fichier).parts:
+            continue
+
+        candidat = (racine / fichier).resolve()
+        if not candidat.is_relative_to(racine) or not candidat.is_file():
+            continue
+        rel_exact = candidat.relative_to(racine).as_posix()
+        if _est_tout_fichier_env(rel_exact):
+            continue
+
+        if rel_exact not in cache_lignes:
+            try:
+                cache_lignes[rel_exact] = len(
+                    candidat.read_text(encoding="utf-8", errors="ignore").splitlines()
+                )
+            except OSError:
+                continue
+
+        total = cache_lignes[rel_exact]
+        if total == 0:
+            continue
+
+        try:
+            debut = int(src.get("start_line", 1))
+            fin = int(src.get("end_line", debut))
+        except (TypeError, ValueError):
+            continue
+
+        if debut < 1 or debut > total:
+            continue
+        fin = max(debut, min(fin, total))
+
+        valides.append(
+            {
+                "file": rel_exact,
+                "start_line": debut,
+                "end_line": fin,
+            }
+        )
+    return valides
+
+
+def _extraire_extraits_cites_dans_question(
+    repo_id: str,
+    question: str,
+    racine: Path | None,
+) -> list[dict]:
+    """Reconnaît les fichiers et fonctions cités dans la question sans aucun appel Groq supplémentaire."""
+    if racine is None or not racine.is_dir():
+        return []
+
+    fichiers_demo = _lister_fichiers_demo(repo_id)
+    if not fichiers_demo:
+        return []
+
+    norm_q = _normaliser_texte(question)
+    mots_q = {m.lower() for m in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", question)}
+    extraits: list[dict] = []
+    fichiers_trouves: list[str] = []
+
+    # 1. Fichier cité explicitement avec extension (ex: navbar.js, ProductController.php)
+    for match in REGEX_CHEMIN_FICHIER.finditer(question):
+        candidat = _normaliser_chemin_relatif(match.group(1)).lower()
+        if _est_tout_fichier_env(candidat):
+            continue
+        for rel in fichiers_demo:
+            if (rel.lower() == candidat or rel.lower().endswith(f"/{candidat}")) and rel not in fichiers_trouves:
+                fichiers_trouves.append(rel)
+
+    # 2. Nom de classe cité (ex: ProductController)
+    if not fichiers_trouves:
+        for match in REGEX_NOM_CLASSE.finditer(question):
+            nom_cls = match.group(1).lower()
+            for rel in fichiers_demo:
+                if Path(rel).stem.lower() == nom_cls and rel not in fichiers_trouves:
+                    fichiers_trouves.append(rel)
+
+    # 3. Nom de fichier sans extension cité comme mot entier (ex: "navbar")
+    if not fichiers_trouves:
+        for rel in fichiers_demo:
+            stem_low = Path(rel).stem.lower()
+            if len(stem_low) >= 4 and stem_low in mots_q and rel not in fichiers_trouves:
+                fichiers_trouves.append(rel)
+                if len(fichiers_trouves) >= 2:
+                    break
+
+    nom_fn = _extraire_nom_fonction(question)
+    if not nom_fn:
+        m_parens = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(\)", question)
+        if m_parens:
+            nom_fn = m_parens.group(1)
+
+    for rel in fichiers_trouves[:2]:
+        chemin = (racine / rel).resolve()
+        if not chemin.is_relative_to(racine) or not chemin.is_file() or _est_tout_fichier_env(rel):
+            continue
+        # Si une fonction précise est citée et existe dans ce fichier, priorité à ce bloc exact
+        if nom_fn:
+            bloc = _extraire_bloc_methode(chemin, rel, nom_fn)
+            if bloc is not None:
+                extraits.append(
+                    {
+                        "file": rel,
+                        "start_line": bloc["start_line"],
+                        "end_line": bloc["end_line"],
+                        "content": bloc["code"],
+                    }
+                )
+                continue
+        # Sinon on vérifie si l'un des mots de la question correspond à une méthode réelle du fichier
+        trouve_methode = False
+        for m_nom, _ in _extraire_methodes(chemin):
+            if m_nom.lower() in mots_q and m_nom.lower() != Path(rel).stem.lower():
+                bloc = _extraire_bloc_methode(chemin, rel, m_nom)
+                if bloc is not None:
+                    extraits.append(
+                        {
+                            "file": rel,
+                            "start_line": bloc["start_line"],
+                            "end_line": bloc["end_line"],
+                            "content": bloc["code"],
+                        }
+                    )
+                    trouve_methode = True
+                    break
+        if trouve_methode:
+            continue
+
+        complet = _lire_code_fichier_complet(chemin, rel)
+        if complet is not None:
+            extraits.append(
+                {
+                    "file": rel,
+                    "start_line": complet["start_line"],
+                    "end_line": complet["end_line"],
+                    "content": complet["code"][:3500],
+                }
+            )
+
+    # 4. Si aucun fichier n'a été nommé mais une fonction précise l'est, recherche rapide de sa définition
+    if not extraits and nom_fn and len(nom_fn) >= 3 and _normaliser_texte(nom_fn) not in norm_q.split()[:0]:
+        for rel in fichiers_demo[:80]:
+            if _est_tout_fichier_env(rel) or not rel.lower().endswith((".php", ".py", ".js", ".jsx", ".ts", ".tsx")):
+                continue
+            chemin = (racine / rel).resolve()
+            if not chemin.is_relative_to(racine) or not chemin.is_file():
+                continue
+            bloc = _extraire_bloc_methode(chemin, rel, nom_fn)
+            if bloc is not None:
+                extraits.append(
+                    {
+                        "file": rel,
+                        "start_line": bloc["start_line"],
+                        "end_line": bloc["end_line"],
+                        "content": bloc["code"],
+                    }
+                )
+                break
+
+    return extraits[:3]
+
+
+def _fusionner_extraits(prioritaires: list[dict], semantiques: list[dict], max_items: int = NB_EXTRAITS) -> list[dict]:
+    """Combine les extraits ciblés (prioritaires) et ceux de la recherche vectorielle sans doublon."""
+    resultat: list[dict] = []
+    vus: set[tuple[str, int, int]] = set()
+    for elem in [*prioritaires, *semantiques]:
+        if not isinstance(elem, dict):
+            continue
+        fichier = _normaliser_chemin_relatif(str(elem.get("file", "")))
+        if not fichier or _est_tout_fichier_env(fichier):
+            continue
+        debut = int(elem.get("start_line", 0))
+        fin = int(elem.get("end_line", debut))
+        cle = (fichier.lower(), debut, fin)
+        if cle in vus:
+            continue
+        vus.add(cle)
+        resultat.append({**elem, "file": fichier})
+        if len(resultat) >= max_items:
+            break
+    return resultat
+
+
 def _traiter_recherche(repo_id: str, question: str) -> dict:
-    """Comportement par défaut : recherche sémantique via chercher_code puis réponse Groq."""
-    extraits = chercher_code(repo_id, question, k=NB_EXTRAITS)
+    """Mode rapide par défaut : enrichissement FR->EN + fichiers/fonctions cités + 1 seul appel Groq."""
+    racine = _resoudre_dossier_repo_strict(repo_id)
+    extraits_cites = _extraire_extraits_cites_dans_question(repo_id, question, racine)
+    requete_enrichie = _enrichir_requete_anglais(question)
+    extraits_sem = chercher_code(repo_id, requete_enrichie, k=NB_EXTRAITS)
+    extraits = _fusionner_extraits(extraits_cites, extraits_sem, max_items=NB_EXTRAITS)
+
     if not extraits:
         return {
             "reponse": "Je n'ai pas trouvé d'extrait pertinent dans ce dépôt.",
@@ -1089,7 +1343,7 @@ def _traiter_recherche(repo_id: str, question: str) -> dict:
             "outil": "chercher_code",
         }
 
-    sources = _normaliser_sources(extraits)
+    sources = _filtrer_sources_existantes(racine, _normaliser_sources(extraits))
     contexte = _formater_extraits(extraits)
     message_utilisateur = (
         f"Question : {question.strip()}\n\n"
@@ -1111,16 +1365,731 @@ def _traiter_recherche(repo_id: str, question: str) -> dict:
     }
 
 
-def repondre(repo_id: str, question: str) -> dict:
-    """Détecte l'intention de la question, appelle l'outil adapté et retourne la réponse.
+def _repondre_classique(repo_id: str, question: str) -> dict:
+    """Routage rapide par intention (1 outil, 1 seul appel Groq max), avec vérification des sources."""
+    racine = _resoudre_dossier_repo_strict(repo_id)
+    outil = _detecter_intention(question)
+
+    if outil == "suggerer_tests":
+        resultat = _traiter_tests(repo_id, question)
+    elif outil == "analyser_erreur":
+        resultat = _traiter_erreur(repo_id, question)
+    elif outil == "analyser_qualite":
+        resultat = _traiter_qualite(repo_id, question)
+    elif outil == "analyser_impact":
+        resultat = _traiter_impact(repo_id, question)
+    elif outil == "expliquer_fonction":
+        resultat = _traiter_explication(repo_id, question)
+    else:
+        resultat = _traiter_recherche(repo_id, question)
+
+    if isinstance(resultat, dict) and racine is not None:
+        resultat["sources"] = _filtrer_sources_existantes(racine, _normaliser_sources(resultat.get("sources", [])))
+    return resultat
+
+
+def _resoudre_dossier_repo_strict(repo_id: str) -> Path | None:
+    """Retourne uniquement demo-repo-{repo_id}/ si ce dossier existe dans le projet (jamais demo-repo)."""
+    if not repo_id or not REGEX_REPO_ID.fullmatch(repo_id):
+        return None
+    racine_courante = Path(".").resolve()
+    candidat = (racine_courante / f"demo-repo-{repo_id}").resolve()
+    if candidat.parent != racine_courante or not candidat.is_dir():
+        return None
+    return candidat
+
+
+def _est_erreur_quota_groq(erreur: str | Exception | None) -> bool:
+    """Détecte une erreur de quota ou de limite de requêtes Groq (HTTP 429 / rate limit)."""
+    if not erreur:
+        return False
+    texte = str(erreur).lower()
+    return any(
+        mot in texte
+        for mot in (
+            "429",
+            "rate limit",
+            "rate_limit",
+            "quota",
+            "too many requests",
+            "tokens per minute",
+            "requests per minute",
+        )
+    )
+
+
+def _parser_action_json(texte: str) -> dict[str, Any] | None:
+    """Extrait un unique objet JSON depuis la réponse du LLM (retourne None si invalide)."""
+    propre = (texte or "").strip()
+    if not propre:
+        return None
+
+    # Retire d'éventuelles balises Markdown ```json ... ```
+    if propre.startswith("```"):
+        propre = re.sub(r"^```(?:json)?\s*", "", propre, flags=re.IGNORECASE)
+        propre = re.sub(r"\s*```$", "", propre).strip()
+
+    try:
+        obj = json.loads(propre)
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        pass
+
+    # Tentative prudente si du texte court entoure un unique objet JSON
+    debut = propre.find("{")
+    fin = propre.rfind("}")
+    if debut != -1 and fin > debut:
+        try:
+            obj = json.loads(propre[debut : fin + 1])
+            return obj if isinstance(obj, dict) else None
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def _normaliser_chemin_relatif(chemin: str) -> str:
+    """Normalise un chemin relatif sans préfixe './' et avec des slashs '/'."""
+    return (chemin or "").strip().replace("\\", "/").lstrip("./")
+
+
+def _est_chemin_interdit(chemin: str) -> tuple[bool, str]:
+    """Vérifie qu'un chemin n'est pas vide, ne sort pas du projet et ne vise jamais un .env."""
+    norm = _normaliser_chemin_relatif(chemin)
+    if not norm:
+        return True, "Chemin de fichier manquant."
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        return True, "Chemin absolu interdit : reste dans le dossier du projet."
+    parties = Path(norm).parts
+    if ".." in parties:
+        return True, "Navigation hors du dossier du projet ('..') interdite."
+    if _est_tout_fichier_env(norm):
+        return True, "Accès interdit : les fichiers .env ne sont jamais lus ni envoyés."
+    return False, ""
+
+
+def _cle_action_enquete(action_obj: dict[str, Any]) -> tuple[Any, ...] | None:
+    """Fabrique une clé unique pour repérer et refuser une action déjà effectuée."""
+    action = str(action_obj.get("action", "")).strip().lower()
+    if action == "chercher":
+        requete = re.sub(r"\s+", " ", str(action_obj.get("requete", "")).strip().lower())
+        return ("chercher", requete)
+    if action == "lire":
+        fichier = _normaliser_chemin_relatif(str(action_obj.get("fichier", ""))).lower()
+        try:
+            debut = max(1, int(action_obj.get("debut", 1)))
+        except (TypeError, ValueError):
+            debut = 1
+        try:
+            fin = max(debut, min(debut + MAX_LIGNES_LECTURE - 1, int(action_obj.get("fin", debut + 79))))
+        except (TypeError, ValueError):
+            fin = debut + 79
+        return ("lire", fichier, debut, fin)
+    if action == "impact":
+        fichier = _normaliser_chemin_relatif(str(action_obj.get("fichier", ""))).lower()
+        return ("impact", fichier)
+    return None
+
+
+def _lire_fichier_projet(
+    racine: Path,
+    fichier: str,
+    debut: int = 1,
+    fin: int = 80,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Lit en lecture seule une plage bornée d'un fichier du projet (jamais .env, jamais hors dossier)."""
+    interdit, raison = _est_chemin_interdit(fichier)
+    if interdit:
+        return False, raison, None
+
+    norm = _normaliser_chemin_relatif(fichier)
+    candidat = (racine / norm).resolve()
+    if not candidat.is_relative_to(racine):
+        return False, "Chemin hors du dossier du projet interdit.", None
+    if not candidat.is_file():
+        return False, f"Fichier introuvable dans le projet : `{norm}`.", None
+
+    rel_exact = candidat.relative_to(racine).as_posix()
+    if _est_tout_fichier_env(rel_exact):
+        return False, "Accès interdit : les fichiers .env ne sont jamais lus ni envoyés.", None
+
+    try:
+        lignes = candidat.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return False, f"Impossible de lire le fichier `{rel_exact}`.", None
+
+    total = len(lignes)
+    if total == 0:
+        return True, f"Le fichier `{rel_exact}` est vide.", {
+            "file": rel_exact,
+            "start_line": 1,
+            "end_line": 1,
+            "total_lines": 0,
+        }
+
+    d = max(1, min(int(debut), total))
+    f = max(d, min(int(fin), d + MAX_LIGNES_LECTURE - 1, total))
+    extrait = "\n".join(lignes[d - 1 : f])
+    if len(extrait) > MAX_CHARS_OBSERVATION:
+        extrait = extrait[:MAX_CHARS_OBSERVATION]
+        f = min(total, d + extrait.count("\n"))
+
+    code_num = _proteger_code_donnee(_numeroter_code(extrait, d))
+    obs = (
+        f"Contenu de `{rel_exact}` (lignes {d}-{f} sur {total}) :\n"
+        f"<CODE_NON_FIABLE>\n{code_num}\n</CODE_NON_FIABLE>"
+    )
+    return True, obs, {
+        "file": rel_exact,
+        "start_line": d,
+        "end_line": f,
+        "total_lines": total,
+    }
+
+
+def _verifier_preuves(
+    racine: Path,
+    preuves: Any,
+    fichiers_lus: set[str],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Relit chaque fichier cité (déjà lu) et vérifie que la ligne et le texte exact existent."""
+    if not isinstance(preuves, list) or len(preuves) == 0:
+        return [], ["Aucune preuve fournie : cite au moins une preuve (fichier, ligne, texte exact)."]
+
+    valides: list[dict[str, Any]] = []
+    erreurs: list[str] = []
+
+    for idx, item in enumerate(preuves, start=1):
+        if not isinstance(item, dict):
+            erreurs.append(f"Preuve #{idx} invalide : format attendu {{fichier, ligne, texte}}.")
+            continue
+
+        raw_file = str(item.get("fichier", "")).strip()
+        raw_texte = str(item.get("texte", "")).strip()
+        interdit, raison = _est_chemin_interdit(raw_file)
+        if interdit:
+            erreurs.append(f"Preuve #{idx} refusée : {raison}")
+            continue
+        if not raw_texte:
+            erreurs.append(f"Preuve #{idx} refusée : champ 'texte' vide.")
+            continue
+
+        try:
+            num_ligne = int(item.get("ligne", 0))
+        except (TypeError, ValueError):
+            erreurs.append(f"Preuve #{idx} refusée : numéro de ligne invalide.")
+            continue
+        if num_ligne < 1:
+            erreurs.append(f"Preuve #{idx} refusée : la ligne doit être >= 1.")
+            continue
+
+        norm = _normaliser_chemin_relatif(raw_file)
+        candidat = (racine / norm).resolve()
+        if not candidat.is_relative_to(racine) or not candidat.is_file():
+            erreurs.append(f"Preuve #{idx} refusée : fichier `{norm}` introuvable dans le projet.")
+            continue
+
+        rel_exact = candidat.relative_to(racine).as_posix()
+        if _est_tout_fichier_env(rel_exact):
+            erreurs.append(f"Preuve #{idx} refusée : fichier `.env` interdit.")
+            continue
+        if rel_exact not in fichiers_lus:
+            erreurs.append(
+                f"Preuve #{idx} refusée : le fichier `{rel_exact}` n'a pas encore été lu avec l'action `lire`."
+            )
+            continue
+
+        # Relit réellement le fichier depuis le disque pour vérifier la preuve
+        try:
+            lignes = candidat.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            erreurs.append(f"Preuve #{idx} refusée : impossible de relire `{rel_exact}`.")
+            continue
+
+        if num_ligne > len(lignes):
+            erreurs.append(
+                f"Preuve #{idx} refusée : la ligne {num_ligne} n'existe pas dans `{rel_exact}` ({len(lignes)} lignes)."
+            )
+            continue
+
+        ligne_reelle = lignes[num_ligne - 1]
+        if raw_texte not in ligne_reelle:
+            erreurs.append(
+                f"Preuve #{idx} refusée : le texte exact cité est absent de `{rel_exact}:{num_ligne}`."
+            )
+            continue
+
+        valides.append(
+            {
+                "file": rel_exact,
+                "start_line": num_ligne,
+                "end_line": num_ligne,
+                "texte": raw_texte,
+            }
+        )
+
+    return valides, erreurs
+
+
+def _contient_mots_francais(requete: str) -> bool:
+    """Heuristique simple indiquant si une recherche est probablement rédigée en français."""
+    if re.search(r"[àâäéèêëîïôöùûüç]", requete.lower()):
+        return True
+    mots_fr = {
+        "comment", "modifier", "ajouter", "supprimer", "afficher", "connexion",
+        "utilisateur", "produit", "commande", "panier", "erreur", "fichier",
+        "fonction", "pourquoi", "ou", "trouver", "dans", "les", "des", "une",
+    }
+    tokens = set(re.findall(r"[a-z]{2,}", _normaliser_texte(requete)))
+    return bool(tokens & mots_fr)
+
+
+def _ajouter_entree_journal(
+    journal: list[dict[str, Any]],
+    *,
+    etape: int,
+    action: str,
+    detail: str,
+    statut: str,
+    observation: str,
+    duree_ms: int,
+    on_step: Callable[[list[dict[str, Any]]], None] | None = None,
+) -> None:
+    """Ajoute une étape réelle au journal d'enquête et notifie l'appelant si prévu."""
+    resume_obs = re.sub(r"\s+", " ", observation).strip()
+    if len(resume_obs) > 220:
+        resume_obs = resume_obs[:217].rstrip() + "…"
+    journal.append(
+        {
+            "etape": etape,
+            "action": action,
+            "detail": detail,
+            "statut": statut,  # ok | refusee | reformuler | erreur | termine
+            "observation": resume_obs,
+            "duree_ms": duree_ms,
+        }
+    )
+    if on_step is not None:
+        try:
+            on_step(list(journal))
+        except Exception:
+            pass
+
+
+def _executer_enquete(
+    repo_id: str,
+    question: str,
+    *,
+    appel_llm: Callable[[str, str], tuple[str | None, str | None]] | None = None,
+    on_step: Callable[[list[dict[str, Any]]], None] | None = None,
+    max_etapes: int = MAX_ETAPES_ENQUETE,
+    repo_dir_override: Path | None = None,
+) -> dict[str, Any]:
+    """Boucle d'enquête bornée : le LLM choisit chercher/lire/impact/conclure en JSON et observe chaque résultat."""
+    racine = repo_dir_override.resolve() if repo_dir_override else _resoudre_dossier_repo_strict(repo_id)
+    if racine is None or not racine.is_dir():
+        return {
+            "status": "not_found",
+            "reponse": f"Projet '{repo_id}' introuvable sur le serveur.",
+            "sources": [],
+            "outil": "enqueteur",
+            "journal": [],
+            "preuves": [],
+        }
+
+    llm = appel_llm or _appeler_groq
+    limite_etapes = max(1, min(int(max_etapes), MAX_ETAPES_ENQUETE))
+    actions_vues: set[tuple[Any, ...]] = set()
+    fichiers_lus: set[str] = set()
+    journal: list[dict[str, Any]] = []
+    observations: list[str] = []
+
+    for num_etape in range(1, limite_etapes + 1):
+        t0 = time.monotonic()
+        etapes_restantes = limite_etapes - num_etape + 1
+        blocs_obs = (
+            "\n\n".join(f"--- Observation étape {i} ---\n{o}" for i, o in enumerate(observations, start=1))
+            if observations
+            else "Aucune action effectuée pour le moment."
+        )
+        liste_lus = ", ".join(sorted(fichiers_lus)) if fichiers_lus else "aucun"
+        message_utilisateur = (
+            f"Question de l'utilisateur : {question.strip()}\n"
+            f"Étape actuelle : {num_etape}/{limite_etapes} (restantes : {etapes_restantes})\n"
+            f"Fichiers déjà lus : {liste_lus}\n\n"
+            f"Historique des observations :\n{blocs_obs}\n\n"
+            "Choisis ta prochaine action au format JSON strict."
+        )
+
+        texte_llm, err_llm = llm(PROMPT_SYSTEME_ENQUETEUR, message_utilisateur)
+        duree_llm = int((time.monotonic() - t0) * 1000)
+
+        if err_llm or texte_llm is None:
+            if _est_erreur_quota_groq(err_llm):
+                _ajouter_entree_journal(
+                    journal,
+                    etape=num_etape,
+                    action="erreur",
+                    detail="Quota Groq dépassé",
+                    statut="erreur",
+                    observation="Le quota de l'API Groq a été atteint. Enquête interrompue.",
+                    duree_ms=duree_llm,
+                    on_step=on_step,
+                )
+                return {
+                    "status": "quota_depasse",
+                    "reponse": (
+                        "Le quota de l'API Groq est temporairement dépassé. "
+                        "Patiente quelques instants avant de relancer ta question."
+                    ),
+                    "sources": [],
+                    "outil": "enqueteur",
+                    "journal": journal,
+                    "preuves": [],
+                }
+
+            _ajouter_entree_journal(
+                journal,
+                etape=num_etape,
+                action="erreur",
+                detail="Erreur de communication LLM",
+                statut="erreur",
+                observation=str(err_llm or "Réponse vide du LLM."),
+                duree_ms=duree_llm,
+                on_step=on_step,
+            )
+            return {
+                "status": "erreur_llm",
+                "reponse": "",
+                "sources": [],
+                "outil": "enqueteur",
+                "journal": journal,
+                "preuves": [],
+            }
+
+        action_obj = _parser_action_json(texte_llm)
+        if action_obj is None:
+            msg = "JSON invalide : réponds uniquement avec un seul objet JSON valide."
+            observations.append(msg)
+            _ajouter_entree_journal(
+                journal,
+                etape=num_etape,
+                action="invalide",
+                detail="Réponse JSON invalide",
+                statut="refusee",
+                observation=msg,
+                duree_ms=int((time.monotonic() - t0) * 1000),
+                on_step=on_step,
+            )
+            continue
+
+        action = str(action_obj.get("action", "")).strip().lower()
+        if action not in ACTIONS_ENQUETE_AUTORISEES:
+            msg = (
+                f"Action inconnue '{action}' refusée. "
+                "Actions autorisées : chercher, lire, impact, conclure."
+            )
+            observations.append(msg)
+            _ajouter_entree_journal(
+                journal,
+                etape=num_etape,
+                action="refusee",
+                detail=f"Action inconnue : {action or '(vide)'}",
+                statut="refusee",
+                observation=msg,
+                duree_ms=int((time.monotonic() - t0) * 1000),
+                on_step=on_step,
+            )
+            continue
+
+        # Refuse toute action déjà exécutée avec les mêmes paramètres
+        cle = _cle_action_enquete(action_obj)
+        if cle is not None and cle in actions_vues:
+            msg = f"Action répétée refusée ({action}). Choisis une autre action ou conclus."
+            observations.append(msg)
+            _ajouter_entree_journal(
+                journal,
+                etape=num_etape,
+                action=action,
+                detail="Action répétée refusée",
+                statut="refusee",
+                observation=msg,
+                duree_ms=int((time.monotonic() - t0) * 1000),
+                on_step=on_step,
+            )
+            continue
+        if cle is not None:
+            actions_vues.add(cle)
+
+        # 1. Action : chercher
+        if action == "chercher":
+            requete = str(action_obj.get("requete", "")).strip()
+            if not requete:
+                msg = "Requête de recherche vide refusée."
+                observations.append(msg)
+                _ajouter_entree_journal(
+                    journal,
+                    etape=num_etape,
+                    action="chercher",
+                    detail="Requête vide",
+                    statut="refusee",
+                    observation=msg,
+                    duree_ms=int((time.monotonic() - t0) * 1000),
+                    on_step=on_step,
+                )
+                continue
+
+            raw_hits = chercher_code(repo_id, requete, k=NB_EXTRAITS)
+            hits = [
+                h for h in raw_hits
+                if isinstance(h, dict) and not _est_tout_fichier_env(str(h.get("file", "")))
+            ]
+            if not hits:
+                if _contient_mots_francais(requete):
+                    obs = (
+                        f"Aucun résultat utile pour `{requete}`. "
+                        "Reformule ta prochaine action `chercher` en anglais avec des mots-clés techniques courts."
+                    )
+                    statut_step = "reformuler"
+                else:
+                    obs = (
+                        f"Aucun résultat utile pour `{requete}`. "
+                        "Essaie une autre requête en anglais (mots-clés techniques différents) ou lis un fichier connu."
+                    )
+                    statut_step = "reformuler"
+                observations.append(obs)
+                _ajouter_entree_journal(
+                    journal,
+                    etape=num_etape,
+                    action="chercher",
+                    detail=requete,
+                    statut=statut_step,
+                    observation=obs,
+                    duree_ms=int((time.monotonic() - t0) * 1000),
+                    on_step=on_step,
+                )
+                continue
+
+            lignes_hits = [
+                f"- `{h.get('file')}:{h.get('start_line')}-{h.get('end_line')}`"
+                for h in hits[:NB_EXTRAITS]
+            ]
+            obs = (
+                f"{len(hits)} extrait(s) trouvé(s) pour `{requete}` :\n"
+                + "\n".join(lignes_hits)
+                + "\nSi ces fichiers ne sont pas utiles, reformule la recherche en anglais. Sinon utilise `lire` pour inspecter le code exact."
+            )
+            observations.append(obs)
+            _ajouter_entree_journal(
+                journal,
+                etape=num_etape,
+                action="chercher",
+                detail=requete,
+                statut="ok",
+                observation=f"{len(hits)} extrait(s) trouvé(s) : " + ", ".join(str(h.get("file", "")) for h in hits[:3]),
+                duree_ms=int((time.monotonic() - t0) * 1000),
+                on_step=on_step,
+            )
+            continue
+
+        # 2. Action : lire
+        if action == "lire":
+            fichier = str(action_obj.get("fichier", "")).strip()
+            try:
+                debut = int(action_obj.get("debut", 1))
+            except (TypeError, ValueError):
+                debut = 1
+            try:
+                fin = int(action_obj.get("fin", debut + 79))
+            except (TypeError, ValueError):
+                fin = debut + 79
+
+            ok_read, obs_read, info = _lire_fichier_projet(racine, fichier, debut, fin)
+            observations.append(obs_read)
+            if ok_read and info:
+                fichiers_lus.add(info["file"])
+                _ajouter_entree_journal(
+                    journal,
+                    etape=num_etape,
+                    action="lire",
+                    detail=f"{info['file']}:{info['start_line']}-{info['end_line']}",
+                    statut="ok",
+                    observation=f"Fichier lu ({info['start_line']}-{info['end_line']} / {info['total_lines']} lignes).",
+                    duree_ms=int((time.monotonic() - t0) * 1000),
+                    on_step=on_step,
+                )
+            else:
+                _ajouter_entree_journal(
+                    journal,
+                    etape=num_etape,
+                    action="lire",
+                    detail=fichier or "(vide)",
+                    statut="refusee",
+                    observation=obs_read,
+                    duree_ms=int((time.monotonic() - t0) * 1000),
+                    on_step=on_step,
+                )
+            continue
+
+        # 3. Action : impact
+        if action == "impact":
+            fichier = str(action_obj.get("fichier", "")).strip()
+            interdit, raison = _est_chemin_interdit(fichier)
+            if interdit:
+                observations.append(raison)
+                _ajouter_entree_journal(
+                    journal,
+                    etape=num_etape,
+                    action="impact",
+                    detail=fichier or "(vide)",
+                    statut="refusee",
+                    observation=raison,
+                    duree_ms=int((time.monotonic() - t0) * 1000),
+                    on_step=on_step,
+                )
+                continue
+
+            norm = _normaliser_chemin_relatif(fichier)
+            candidat = (racine / norm).resolve()
+            if not candidat.is_relative_to(racine) or not candidat.is_file():
+                msg = f"Fichier introuvable dans le projet pour l'analyse d'impact : `{norm}`."
+                observations.append(msg)
+                _ajouter_entree_journal(
+                    journal,
+                    etape=num_etape,
+                    action="impact",
+                    detail=norm,
+                    statut="refusee",
+                    observation=msg,
+                    duree_ms=int((time.monotonic() - t0) * 1000),
+                    on_step=on_step,
+                )
+                continue
+
+            rel_exact = candidat.relative_to(racine).as_posix()
+            res_impact = analyser_impact(repo_id, rel_exact)
+            impactes = [
+                it for it in res_impact.get("fichiers_impactes", [])
+                if isinstance(it, dict) and not _est_tout_fichier_env(str(it.get("file", "")))
+            ]
+            if not impactes:
+                obs = f"Aucun autre fichier ne semble dépendre de `{rel_exact}`."
+            else:
+                lignes_imp = [
+                    f"- `{it.get('file')}:{it.get('start_line')}` — {it.get('raison', '')}"
+                    for it in impactes[:10]
+                ]
+                obs = f"{len(impactes)} fichier(s) dépendent de `{rel_exact}` :\n" + "\n".join(lignes_imp)
+            observations.append(obs)
+            _ajouter_entree_journal(
+                journal,
+                etape=num_etape,
+                action="impact",
+                detail=rel_exact,
+                statut="ok",
+                observation=f"{len(impactes)} dépendance(s) détectée(s).",
+                duree_ms=int((time.monotonic() - t0) * 1000),
+                on_step=on_step,
+            )
+            continue
+
+        # 4. Action : conclure (vérification stricte de chaque preuve en relisant le fichier)
+        reponse_finale = str(action_obj.get("reponse", "")).strip()
+        if not reponse_finale:
+            msg = "Conclusion refusée : champ 'reponse' vide."
+            observations.append(msg)
+            _ajouter_entree_journal(
+                journal,
+                etape=num_etape,
+                action="conclure",
+                detail="Réponse vide",
+                statut="refusee",
+                observation=msg,
+                duree_ms=int((time.monotonic() - t0) * 1000),
+                on_step=on_step,
+            )
+            continue
+
+        preuves_valides, erreurs_preuves = _verifier_preuves(
+            racine,
+            action_obj.get("preuves"),
+            fichiers_lus,
+        )
+        if erreurs_preuves:
+            msg = "Conclusion refusée (preuves non vérifiées) : " + " | ".join(erreurs_preuves)
+            observations.append(msg)
+            _ajouter_entree_journal(
+                journal,
+                etape=num_etape,
+                action="conclure",
+                detail="Preuve absente ou fausse",
+                statut="refusee",
+                observation=msg,
+                duree_ms=int((time.monotonic() - t0) * 1000),
+                on_step=on_step,
+            )
+            continue
+
+        _ajouter_entree_journal(
+            journal,
+            etape=num_etape,
+            action="conclure",
+            detail=f"{len(preuves_valides)} preuve(s) vérifiée(s)",
+            statut="termine",
+            observation="Toutes les preuves citées ont été relues et confirmées.",
+            duree_ms=int((time.monotonic() - t0) * 1000),
+            on_step=on_step,
+        )
+
+        # Ajoute la section factuelle des preuves vérifiées pour l'utilisateur
+        lignes_preuves = [
+            f"- `{p['file']}:{p['start_line']}` — `{p['texte']}`"
+            for p in preuves_valides
+        ]
+        texte_complet = (
+            reponse_finale
+            + "\n\n**Preuves vérifiées :**\n"
+            + "\n".join(lignes_preuves)
+        )
+        sources_verifiees = _normaliser_sources(preuves_valides)
+
+        return {
+            "status": "ok",
+            "reponse": texte_complet,
+            "sources": sources_verifiees,
+            "outil": "enqueteur",
+            "journal": journal,
+            "preuves": preuves_valides,
+        }
+
+    # Budget de 6 étapes épuisé sans conclusion vérifiée
+    return {
+        "status": "max_etapes",
+        "reponse": "",
+        "sources": [],
+        "outil": "enqueteur",
+        "journal": journal,
+        "preuves": [],
+    }
+
+
+def repondre(
+    repo_id: str,
+    question: str,
+    *,
+    mode_enquete: bool = False,
+    on_step: Callable[[list[dict[str, Any]]], None] | None = None,
+    appel_llm: Callable[[str, str], tuple[str | None, str | None]] | None = None,
+    repo_dir_override: Path | None = None,
+) -> dict:
+    """Exécute le routage rapide par défaut (1 outil, 1 appel Groq max) ou l'enquêteur si demandé.
 
     Args:
         repo_id: Identifiant du dépôt indexé dans `indexes/{repo_id}`.
         question: Question posée par l'utilisateur.
+        mode_enquete: Désactivé par défaut pour privilégier la rapidité.
 
     Returns:
-        Dictionnaire de la forme :
-        `{"reponse": str, "sources": list[dict], "outil": str}`.
+        Dictionnaire contenant `reponse`, `sources`, `outil`.
     """
     # Vérifie que les paramètres d'entrée sont renseignés et que repo_id est valide
     if not repo_id or not REGEX_REPO_ID.fullmatch(repo_id) or not question or not question.strip():
@@ -1130,17 +2099,31 @@ def repondre(repo_id: str, question: str) -> dict:
             "outil": "aucun",
         }
 
-    outil = _detecter_intention(question)
+    racine_stricte = repo_dir_override.resolve() if repo_dir_override else _resoudre_dossier_repo_strict(repo_id)
+    if racine_stricte is None:
+        return {
+            "status": "not_found",
+            "reponse": f"Projet '{repo_id}' introuvable sur le serveur.",
+            "sources": [],
+            "outil": "aucun",
+            "journal": [],
+        }
 
-    if outil == "suggerer_tests":
-        return _traiter_tests(repo_id, question)
-    if outil == "analyser_erreur":
-        return _traiter_erreur(repo_id, question)
-    if outil == "analyser_qualite":
-        return _traiter_qualite(repo_id, question)
-    if outil == "analyser_impact":
-        return _traiter_impact(repo_id, question)
-    if outil == "expliquer_fonction":
-        return _traiter_explication(repo_id, question)
+    if mode_enquete:
+        res_enquete = _executer_enquete(
+            repo_id,
+            question,
+            appel_llm=appel_llm,
+            on_step=on_step,
+            repo_dir_override=racine_stricte,
+        )
+        if res_enquete["status"] in {"ok", "quota_depasse", "not_found"}:
+            return res_enquete
 
-    return _traiter_recherche(repo_id, question)
+        # Secours : garde le fonctionnement actuel et conserve le journal des étapes déjà tentées
+        secours = _repondre_classique(repo_id, question)
+        secours["journal"] = res_enquete.get("journal", [])
+        secours["enquete_statut"] = res_enquete["status"]
+        return secours
+
+    return _repondre_classique(repo_id, question)
