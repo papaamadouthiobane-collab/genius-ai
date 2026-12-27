@@ -1891,6 +1891,13 @@ export default function Home() {
     depot: DepotInfo,
     event: ReactMouseEvent<HTMLButtonElement>
   ) => {
+    if (depot.repo_id === "test1") {
+      afficherNotification(
+        "erreur",
+        "Le dépôt de démonstration test1 ne peut pas être supprimé."
+      );
+      return;
+    }
     triggerSuppressionRef.current = event.currentTarget;
     setModalSuppression({
       type: "supprimer_depot",
@@ -1901,12 +1908,27 @@ export default function Home() {
 
   // Supprime un dépôt et ses données persistées côté serveur (DELETE /repo/{repoId})
   const executerSupprimerDepot = async (depot: DepotInfo, nbTraitements: number) => {
+    if (depot.repo_id === "test1") {
+      afficherNotification(
+        "erreur",
+        "Le dépôt de démonstration test1 ne peut pas être supprimé."
+      );
+      return;
+    }
+
     try {
       const res = await fetch(`${API_URL}/repo/${depot.repo_id}`, {
         method: "DELETE",
       });
       if (!res.ok && res.status !== 404) {
-        throw new Error(`Erreur serveur (${res.status}).`);
+        let message = `Erreur serveur (${res.status}).`;
+        try {
+          const data = (await res.json()) as { detail?: string };
+          if (data.detail) message = data.detail;
+        } catch {
+          // Conserve le message par défaut
+        }
+        throw new Error(message);
       }
     } catch (err) {
       afficherNotification(
@@ -2736,15 +2758,17 @@ export default function Home() {
                               Vider
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={(e) => demanderSupprimerDepot(depot, e)}
-                            aria-label={`Supprimer le dépôt ${depot.nom}`}
-                            title="Supprimer le dépôt"
-                            className="rounded-md p-1 text-slate-400 transition hover:bg-red-950/60 hover:text-red-300"
-                          >
-                            <IconeTrash className="h-3.5 w-3.5" />
-                          </button>
+                          {depot.repo_id !== "test1" && (
+                            <button
+                              type="button"
+                              onClick={(e) => demanderSupprimerDepot(depot, e)}
+                              aria-label={`Supprimer le dépôt ${depot.nom}`}
+                              title="Supprimer le dépôt"
+                              className="rounded-md p-1 text-slate-400 transition hover:bg-red-950/60 hover:text-red-300"
+                            >
+                              <IconeTrash className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                         </div>
                       </>
                     )}
@@ -3179,7 +3203,11 @@ export default function Home() {
               type="text"
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
-              placeholder="Pose ta question sur le projet Laravel..."
+              placeholder={
+                !repoId || repoId === "test1"
+                  ? "Pose ta question sur le projet Laravel..."
+                  : `Pose ta question sur le projet ${depotActif.nom.replace(/\.zip$/i, "")}...`
+              }
               disabled={chargement || !repoId}
               className="flex-1 rounded-xl border border-slate-700/60 bg-slate-950/70 px-4 py-3.5 text-sm text-slate-100 placeholder-slate-400 outline-none transition focus:border-cyan-400/70 focus:ring-2 focus:ring-cyan-500/30 disabled:opacity-60 sm:text-base"
             />

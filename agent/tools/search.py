@@ -114,7 +114,7 @@ def chercher_code(repo_id: str, query: str, k: int = 5) -> list[dict]:
     # Vérifie que la collection n'est pas vide et élargit la fenêtre pour compenser les fichiers filtrés
     total_chunks = collection.count()
     if total_chunks == 0:
-        return []
+        return [] 
     n_results = min(total_chunks, max(k * 10, 50))
 
     # Calcule l'embedding de la requête avec le modèle en cache

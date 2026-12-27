@@ -543,31 +543,39 @@ def delete_repo(
     repo_id: str,
     x_owner_id: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """Supprime un projet persisté et ses données associées (sans jamais supprimer demo-repo)."""
+    """Supprime un projet persisté et ses données associées (protège test1 / demo-repo)."""
+    if not repo_id or not storage.REGEX_REPO_ID.fullmatch(repo_id):
+        raise HTTPException(status_code=400, detail="Identifiant de dépôt invalide.")
+
+    if repo_id == "test1":
+        raise HTTPException(
+            status_code=400,
+            detail="Le dépôt de démonstration test1 ne peut pas être supprimé.",
+        )
+
     owner = storage.normalize_owner_id(x_owner_id)
     _assert_repo_accessible(repo_id, owner)
     deleted = storage.delete_project(repo_id, owner_id=owner)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Projet '{repo_id}' introuvable.")
 
-    # Nettoie les fichiers disque uniquement pour un dépôt uploadé (préserve toujours demo-repo)
-    if repo_id.startswith("repo_"):
-        dossier_upload = Path(f"demo-repo-{repo_id}").resolve()
-        racine_courante = Path(".").resolve()
-        if dossier_upload.is_dir() and dossier_upload.parent == racine_courante:
-            shutil.rmtree(dossier_upload, ignore_errors=True)
+    # Nettoie les fichiers disque pour tout dépôt uploadé (préserve toujours demo-repo)
+    dossier_upload = Path(f"demo-repo-{repo_id}").resolve()
+    racine_courante = Path(".").resolve()
+    if dossier_upload.is_dir() and dossier_upload.parent == racine_courante:
+        shutil.rmtree(dossier_upload, ignore_errors=True)
 
-        zip_archive = storage.DOSSIER_UPLOADS / f"{repo_id}.zip"
-        if zip_archive.is_file():
-            zip_archive.unlink(missing_ok=True)
+    zip_archive = storage.DOSSIER_UPLOADS / f"{repo_id}.zip"
+    if zip_archive.is_file():
+        zip_archive.unlink(missing_ok=True)
 
-        tree_file = DOSSIER_INDEX / f"{repo_id}_tree.json"
-        if tree_file.is_file():
-            tree_file.unlink(missing_ok=True)
+    tree_file = DOSSIER_INDEX / f"{repo_id}_tree.json"
+    if tree_file.is_file():
+        tree_file.unlink(missing_ok=True)
 
-        index_dir = (DOSSIER_INDEX / repo_id).resolve()
-        if index_dir.is_dir() and index_dir.parent == DOSSIER_INDEX.resolve():
-            shutil.rmtree(index_dir, ignore_errors=True)
+    index_dir = (DOSSIER_INDEX / repo_id).resolve()
+    if index_dir.is_dir() and index_dir.parent == DOSSIER_INDEX.resolve():
+        shutil.rmtree(index_dir, ignore_errors=True)
 
     return {"deleted": True, "repo_id": repo_id, "project": deleted}
 

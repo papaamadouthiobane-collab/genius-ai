@@ -587,3 +587,4 @@ def analyser_qualite(repo_id: str, fichier_cible: str = "") -> dict:
         "extraits_pour_ia": extraits_pour_ia,
         "lignes_par_fichier": lignes_par_fichier,
     }
+
