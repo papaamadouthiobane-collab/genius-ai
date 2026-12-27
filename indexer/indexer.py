@@ -4,10 +4,22 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import chromadb
 from sentence_transformers import SentenceTransformer
+
+REGEX_REPO_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+BATCH_SIZE = 100
+
+
+def is_sensitive_env_file(path_or_name: str) -> bool:
+    """Retourne True pour .env et .env.* sauf .env.example."""
+    name = Path(path_or_name.replace("\\", "/")).name.lower()
+    if name == ".env.example":
+        return False
+    return name == ".env" or name.startswith(".env.")
 
 # Dossiers ignorés lors du parcours du dépôt
 IGNORED_DIRS: set[str] = {
@@ -56,6 +68,10 @@ def list_files(repo_path: str) -> list[str]:
         dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
 
         for filename in filenames:
+            # Exclut les fichiers secrets (.env et .env.* sauf .env.example)
+            if is_sensitive_env_file(filename):
+                continue
+
             # Vérification par suffixe pour gérer correctement les extensions composées (.min.js)
             if filename.lower().endswith(IGNORED_EXTENSIONS):
                 continue
@@ -100,7 +116,16 @@ def chunk_file(path: str, rel: str, max_lines: int = 60) -> list[dict]:
 
 
 def index_repo(repo_path: str, repo_id: str) -> dict:
-    """Indexe un dépôt dans ChromaDB et écrit son arborescence JSON dans indexes/."""
+    """Indexe un dépôt dans ChromaDB par lots et écrit son arborescence JSON dans indexes/."""
+    if not repo_id or not REGEX_REPO_ID.fullmatch(repo_id):
+        raise ValueError("Identifiant de dépôt invalide.")
+
+    racine_index = Path("indexes").resolve()
+    index_dir = (racine_index / repo_id).resolve()
+    tree_path = (racine_index / f"{repo_id}_tree.json").resolve()
+    if index_dir.parent != racine_index or tree_path.parent != racine_index:
+        raise ValueError("Identifiant de dépôt invalide.")
+
     files = list_files(repo_path)
     all_chunks: list[dict] = []
 
@@ -108,10 +133,9 @@ def index_repo(repo_path: str, repo_id: str) -> dict:
         full_path = os.path.join(repo_path, rel)
         all_chunks.extend(chunk_file(full_path, rel))
 
-    index_dir = Path("indexes") / repo_id
     index_dir.mkdir(parents=True, exist_ok=True)
 
-    client = chromadb.PersistentClient(path=f"indexes/{repo_id}")
+    client = chromadb.PersistentClient(path=str(index_dir))
     collection = client.get_or_create_collection(name="code")
 
     if all_chunks:
@@ -131,13 +155,15 @@ def index_repo(repo_path: str, repo_id: str) -> dict:
             for chunk in all_chunks
         ]
 
-        # Utilise upsert pour permettre de réindexer un dépôt sans erreur d'identifiant dupliqué
-        collection.upsert(
-            ids=ids,
-            embeddings=embeddings,
-            documents=documents,
-            metadatas=metadatas,
-        )
+        # Upsert par lots pour limiter l'usage mémoire et respecter les limites ChromaDB
+        for debut in range(0, len(all_chunks), BATCH_SIZE):
+            fin = debut + BATCH_SIZE
+            collection.upsert(
+                ids=ids[debut:fin],
+                embeddings=embeddings[debut:fin],
+                documents=documents[debut:fin],
+                metadatas=metadatas[debut:fin],
+            )
 
     tree = {
         "repo_id": repo_id,
@@ -145,7 +171,6 @@ def index_repo(repo_path: str, repo_id: str) -> dict:
         "nb_chunks": len(all_chunks),
     }
 
-    tree_path = Path("indexes") / f"{repo_id}_tree.json"
     with open(tree_path, "w", encoding="utf-8") as f:
         json.dump(tree, f, indent=2, ensure_ascii=False)
 

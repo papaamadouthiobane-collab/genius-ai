@@ -146,7 +146,17 @@ export interface ArbreNoeud {
 }
 
 export type TypeProblemeCode = "erreur" | "qualite" | "avertissement" | "suggestion";
-export type GraviteProbleme = "critique" | "elevee" | "moyenne" | "faible";
+export type GraviteProbleme = "critique" | "elevee" | "moyenne" | "faible" | "indeterminee";
+export type SourceTypeProbleme = "regle" | "outil" | "ia";
+
+export interface CouvertureAnalyseQualite {
+  nbFichiersAnalyses: number;
+  nbLignesAnalysees: number;
+  fichiersLaissesDeCote: string[];
+  fichiersNonEnvoyesIa: string[];
+  statutIa: "ok" | "indisponible" | "non_executee";
+  nbRejeteesIa?: number;
+}
 
 export interface ProblemeCodeItem {
   id: string;
@@ -156,11 +166,14 @@ export interface ProblemeCodeItem {
   fichier: string;
   ligneDebut?: number;
   ligneFin?: number;
+  extrait?: string;
   description: string;
   explication?: string;
   correction?: string;
+  verification?: string;
   verifie: boolean;
   sourceOutil: string;
+  sourceType?: SourceTypeProbleme;
 }
 
 export interface ImpactDependance {
@@ -650,93 +663,311 @@ function parserReferenceLigne(ref: string): {
   };
 }
 
-// Parse la sortie Markdown réelle de `analyser_qualite` en observations pédagogiques
-export function parserReponseQualite(
+function normaliserGravite(raw?: string | null): GraviteProbleme {
+  const val = (raw ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toLowerCase();
+  if (val === "critique") return "critique";
+  if (val === "elevee" || val === "haute") return "elevee";
+  if (val === "moyenne") return "moyenne";
+  if (val === "faible" || val === "mineure") return "faible";
+  return "indeterminee";
+}
+
+function normaliserTypeProbleme(raw?: string | null): TypeProblemeCode {
+  const val = (raw ?? "").trim().toLowerCase();
+  if (val === "erreur") return "erreur";
+  if (val === "avertissement" || val === "risque") return "avertissement";
+  if (val === "suggestion" || val === "ia") return "suggestion";
+  return "qualite";
+}
+
+function dedoublonnerProblemes(items: ProblemeCodeItem[]): ProblemeCodeItem[] {
+  const vus = new Set<string>();
+  const uniques: ProblemeCodeItem[] = [];
+  for (const item of items) {
+    const titreNorm = item.titre.trim().toLowerCase();
+    const cle = `${item.fichier.toLowerCase()}|${item.ligneDebut ?? 0}|${item.ligneFin ?? 0}|${titreNorm}`;
+    if (vus.has(cle)) continue;
+    vus.add(cle);
+    uniques.push(item);
+  }
+  return uniques;
+}
+
+export interface RapportQualiteParse {
+  score: number | null;
+  nbSignaux: number | null;
+  cible: string | null;
+  items: ProblemeCodeItem[];
+  couverture: CouvertureAnalyseQualite | null;
+}
+
+// Construit le rapport à partir de `quality_report` structuré si présent, sinon parse le Markdown
+export function construireRapportQualiteDepuisResult(
+  result: Record<string, unknown> | null | undefined,
   reponse: string,
   sources: Source[]
-): { score: number | null; nbSignaux: number | null; cible: string; items: ProblemeCodeItem[] } {
-  const matchScore = reponse.match(/Score\s*:\s*\*\*(\d+)\/100\*\*/i);
+): RapportQualiteParse {
+  const qr = result && typeof result === "object" ? result.quality_report : null;
+  if (qr && typeof qr === "object") {
+    const data = qr as Record<string, unknown>;
+    const rawItems = Array.isArray(data.items) ? data.items : [];
+    const items: ProblemeCodeItem[] = [];
+
+    rawItems.forEach((raw, idx) => {
+      if (!raw || typeof raw !== "object") return;
+      const obj = raw as Record<string, unknown>;
+      const fichier = String(obj.file ?? "").replace(/\\/g, "/").trim();
+      const titre = String(obj.titre ?? "").trim();
+      const explication = String(obj.explication ?? obj.description ?? "").trim();
+      // N'invente jamais de carte générique sans fichier, titre ni explication
+      if (!fichier || !titre || !explication) return;
+
+      const ligneDebut = Number.isFinite(Number(obj.start_line))
+        ? Number(obj.start_line)
+        : undefined;
+      const ligneFin = Number.isFinite(Number(obj.end_line))
+        ? Number(obj.end_line)
+        : ligneDebut;
+      const sourceTypeRaw = String(obj.source_type ?? "regle").toLowerCase();
+      const sourceType: SourceTypeProbleme =
+        sourceTypeRaw === "ia"
+          ? "ia"
+          : sourceTypeRaw === "outil"
+            ? "outil"
+            : "regle";
+      const type = sourceType === "ia" ? "suggestion" : normaliserTypeProbleme(String(obj.categorie ?? ""));
+      const extrait = String(obj.extrait ?? "").trim() || undefined;
+      const correction = String(obj.correction ?? "").trim() || undefined;
+
+      items.push({
+        id: `qual-struct-${idx}-${fichier}-${ligneDebut ?? 0}`,
+        titre,
+        type,
+        gravite: normaliserGravite(String(obj.gravite ?? "")),
+        fichier,
+        ligneDebut,
+        ligneFin,
+        extrait,
+        description: String(obj.description ?? explication).trim(),
+        explication,
+        correction,
+        verification:
+          type === "avertissement" || sourceType === "ia"
+            ? "Vérifie le comportement réel sur cet extrait avant d'appliquer une modification."
+            : undefined,
+        verifie: Boolean(obj.verifie) && sourceType !== "ia",
+        sourceOutil: String(obj.source_outil ?? "analyser_qualite"),
+        sourceType,
+      });
+    });
+
+    const uniques = dedoublonnerProblemes(items);
+    const scoreRaw = data.score;
+    const score = typeof scoreRaw === "number" && Number.isFinite(scoreRaw) ? scoreRaw : null;
+    const cible = typeof data.cible === "string" && data.cible.trim() ? data.cible.trim() : null;
+    const nbFichiers = Number(data.nb_fichiers_analyses ?? 0);
+    const nbLignes = Number(data.nb_lignes_analysees ?? 0);
+    const laisses = Array.isArray(data.fichiers_laisses_de_cote)
+      ? data.fichiers_laisses_de_cote.map((x) => String(x))
+      : [];
+    const nonEnvoyesIa = Array.isArray(data.fichiers_non_envoyes_ia)
+      ? data.fichiers_non_envoyes_ia.map((x) => String(x))
+      : [];
+    const statutIaRaw = String(data.statut_ia ?? "non_executee");
+    const statutIa: CouvertureAnalyseQualite["statutIa"] =
+      statutIaRaw === "ok"
+        ? "ok"
+        : statutIaRaw === "indisponible"
+          ? "indisponible"
+          : "non_executee";
+
+    return {
+      score,
+      nbSignaux: uniques.length,
+      cible,
+      items: uniques,
+      couverture: {
+        nbFichiersAnalyses: Number.isFinite(nbFichiers) ? nbFichiers : 0,
+        nbLignesAnalysees: Number.isFinite(nbLignes) ? nbLignes : 0,
+        fichiersLaissesDeCote: laisses,
+        fichiersNonEnvoyesIa: nonEnvoyesIa,
+        statutIa,
+        nbRejeteesIa: Number(data.nb_rejetees_ia ?? 0) || 0,
+      },
+    };
+  }
+
+  return parserReponseQualite(reponse, sources);
+}
+
+// Parse la sortie Markdown de `analyser_qualite` (formats nouveau et historique) sans jamais inventer de carte générique
+export function parserReponseQualite(
+  reponse: string,
+  _sources: Source[]
+): RapportQualiteParse {
+  void _sources;
+  const matchScore = reponse.match(/Score(?:\s*\([^)]*\))?\s*:\s*\*\*(\d+)\/100\*\*/i);
   const score = matchScore ? Number(matchScore[1]) : null;
   const matchNb = reponse.match(/\((\d+)\s+signal/i);
   const nbSignaux = matchNb ? Number(matchNb[1]) : null;
   const matchCible = reponse.match(/Analyse de qualit[eé] de\s+`([^`]+)`/i);
-  const cible = matchCible ? matchCible[1] : "dépôt";
+  const cible = matchCible ? matchCible[1] : null;
+
+  // Extraction optionnelle des métadonnées de couverture
+  const matchCouv = reponse.match(/\*\*Couverture\s*:\*\*\s*(\d+)\s+fichier\(s\)\s+analys[eé]\(s\)\s*\((\d+)\s+ligne/i);
+  const matchLaisses = reponse.match(/\*\*Fichiers laiss[eé]s de c[oô]t[eé]\s*\(\d+\)\s*:\*\*\s*(.+)/i);
+  const fichiersLaisses: string[] = [];
+  if (matchLaisses) {
+    for (const m of matchLaisses[1].matchAll(/`([^`]+)`/g)) {
+      fichiersLaisses.push(m[1]);
+    }
+  }
+  const statutIa: CouvertureAnalyseQualite["statutIa"] =
+    reponse.toLowerCase().includes("analyse ia (groq) indisponible") ||
+    reponse.toLowerCase().includes("réponse ia non structurée ignorée")
+      ? "indisponible"
+      : reponse.includes("### Suggestions de l'IA")
+        ? "ok"
+        : "non_executee";
+
+  const couverture: CouvertureAnalyseQualite | null = matchCouv
+    ? {
+        nbFichiersAnalyses: Number(matchCouv[1]),
+        nbLignesAnalysees: Number(matchCouv[2]),
+        fichiersLaissesDeCote: fichiersLaisses,
+        fichiersNonEnvoyesIa: [],
+        statutIa,
+      }
+    : null;
 
   const items: ProblemeCodeItem[] = [];
   const lignes = reponse.split(/\r?\n/);
+  let sectionActuelle: "regles" | "ia" = "regles";
 
   for (let i = 0; i < lignes.length; i++) {
-    const matchPuces = lignes[i].match(/^-\s+`([^`]+)`\s+—\s+(.+)$/);
-    if (!matchPuces) continue;
-    const ref = parserReferenceLigne(matchPuces[1]);
-    const descBrute = matchPuces[2].trim();
-    const descLower = descBrute.toLowerCase();
-
-    let type: TypeProblemeCode = "qualite";
-    let gravite: GraviteProbleme = "faible";
-    let titre = "Point d'attention sur la qualité";
-    let description = descBrute;
-    let explication =
-      "Ce point est issu d'une vérification automatique du code. Il mérite une relecture dans le contexte de ton projet.";
-    let correction: string | undefined;
-
-    if (descLower.includes("fonction") && descLower.includes("lignes")) {
-      const matchFn = descBrute.match(/'([^']+)'/);
-      const matchLen = descBrute.match(/fait\s+(\d+)\s+lignes/i);
-      const nomFn = matchFn ? matchFn[1] : "cette fonction";
-      const nbLignes = matchLen ? ` (${matchLen[1]} lignes)` : "";
-      type = "qualite";
-      gravite = "elevee";
-      titre = `Fonction volumineuse : ${nomFn}`;
-      description = `La fonction ${nomFn} concentre beaucoup de logique${nbLignes}, ce qui rend sa lecture et ses modifications plus délicates.`;
-      explication =
-        "Une fonction trop longue cumule souvent plusieurs responsabilités. En génie logiciel, il est plus sûr et plus simple de tester et maintenir de petites fonctions dédiées à une seule tâche.";
-      correction =
-        "Identifie les étapes distinctes dans cette fonction et extrais chacune dans une sous-fonction clairement nommée.";
-    } else if (descLower.includes("répétée") || descLower.includes("repetee")) {
-      const matchRep = descBrute.match(/r[eé]p[eé]t[eé]e\s+(\d+)\s+fois/i);
-      const nbFois = matchRep ? ` (${matchRep[1]} occurrences)` : "";
-      type = "qualite";
-      gravite = "moyenne";
-      titre = "Logique répétée plusieurs fois";
-      description = `Un même extrait de code apparaît à plusieurs endroits dans ce fichier${nbFois}.`;
-      explication =
-        "La duplication augmente le risque d'oubli : si une règle métier change, il faut penser à la corriger partout. La factorisation rend le code plus cohérent.";
-      correction =
-        "Regroupe le comportement répété dans une fonction réutilisable ou une constante partagée, puis appelle-la aux différents endroits.";
-    } else if (descLower.includes("fixme") || descLower.includes("hack")) {
-      const estHack = descLower.includes("hack");
-      type = "avertissement";
-      gravite = "moyenne";
-      titre = estHack ? "Contournement temporaire signalé" : "Correctif laissé en suspens";
-      description = estHack
-        ? "Un commentaire indique une solution de contournement dans ce passage."
-        : "Un commentaire signale un comportement à corriger ultérieurement.";
-      explication =
-        "Ce n'est pas nécessairement une panne active, mais ces passages cachent souvent des fragilités, des effets de bord ou des hypothèses temporaires.";
-      correction =
-        "Relis ce passage et vérifie si le contournement est toujours nécessaire ou s'il peut être remplacé par une implémentation pérenne.";
-    } else if (descLower.includes("todo")) {
-      type = "avertissement";
-      gravite = "faible";
-      titre = "Travail restant mentionné dans le code";
-      description =
-        "Un commentaire rappelle une tâche ou une amélioration qui n'a pas encore été finalisée.";
-      explication =
-        "Garder une trace des tâches inachevées aide à vérifier qu'aucune fonctionnalité attendue ou sécurité importante n'a été oubliée avant la livraison.";
-      correction =
-        "Confirme s'il faut terminer cette tâche maintenant, la planifier ou supprimer le commentaire s'il est obsolète.";
-    } else if (descLower.includes("caractères") || descLower.includes("caracteres")) {
-      type = "qualite";
-      gravite = "faible";
-      titre = "Lisibilité : ligne très longue";
-      description =
-        "Cette ligne est difficile à lire d'un coup d'œil sans faire défiler horizontalement.";
-      explication =
-        "Des lignes plus courtes facilitent la lecture en équipe, les revues de code et la comparaison des modifications dans Git.";
-      correction =
-        "Découpe l'expression sur plusieurs lignes ou introduis une variable intermédiaire au nom explicite.";
+    const ligne = lignes[i];
+    if (/^###\s+Suggestions de l'IA/i.test(ligne.trim())) {
+      sectionActuelle = "ia";
+      continue;
     }
+    if (/^###\s+Probl[eè]mes d[eé]tect[eé]s par les r[eè]gles/i.test(ligne.trim())) {
+      sectionActuelle = "regles";
+      continue;
+    }
+
+    // Sous-ligne de correction attachée au dernier item parsé
+    const matchCorrection = ligne.match(/^\s+-\s+\*Correction propos[eé]e\s*:\*\s*(.+)$/i);
+    if (matchCorrection && items.length > 0) {
+      items[items.length - 1].correction = matchCorrection[1].trim();
+      continue;
+    }
+
+    // Format nouveau : `- **[gravite]** \`file:line\` — **Titre** : explication`
+    // ou `- **[gravite]** \`file:line\` — description`
+    const matchNouveau = ligne.match(
+      /^-\s+\*\*\[([^\]]+)\]\*\*\s+`([^`]+)`\s+—\s+(.+)$/
+    );
+    // Format historique : `- \`file:line\` — description`
+    const matchAncien = !matchNouveau
+      ? ligne.match(/^-\s+`([^`]+)`\s+—\s+(.+)$/)
+      : null;
+
+    if (!matchNouveau && !matchAncien) continue;
+
+    const graviteBrute = matchNouveau ? matchNouveau[1] : "";
+    const refBrute = matchNouveau ? matchNouveau[2] : matchAncien![1];
+    const corpsBrut = (matchNouveau ? matchNouveau[3] : matchAncien![2]).trim();
+    const ref = parserReferenceLigne(refBrute);
+    if (!ref.fichier || !corpsBrut) continue;
+
+    const matchTitreCorps = corpsBrut.match(/^\*\*([^*]+)\*\*\s*:\s*(.+)$/);
+    const descLower = corpsBrut.toLowerCase();
+
+    let type: TypeProblemeCode = sectionActuelle === "ia" ? "suggestion" : "qualite";
+    let gravite: GraviteProbleme = graviteBrute
+      ? normaliserGravite(graviteBrute)
+      : "indeterminee";
+    let titre = matchTitreCorps ? matchTitreCorps[1].trim() : "";
+    let description = matchTitreCorps ? matchTitreCorps[2].trim() : corpsBrut;
+    let explication = description;
+    let correction: string | undefined;
+    let verification: string | undefined;
+
+    if (sectionActuelle === "ia") {
+      type = "suggestion";
+      if (!titre) titre = "Piste signalée par l'IA";
+      verification =
+        "Proposition de l'IA : relis l'extrait concerné et teste avant toute modification.";
+    } else if (!matchTitreCorps) {
+      if (descLower.includes("fonction") && descLower.includes("lignes")) {
+        const matchFn = corpsBrut.match(/'([^']+)'/);
+        const matchLen = corpsBrut.match(/fait\s+(\d+)\s+lignes/i);
+        const nomFn = matchFn ? matchFn[1] : "cette fonction";
+        const nbLignes = matchLen ? ` (${matchLen[1]} lignes)` : "";
+        type = "qualite";
+        if (gravite === "indeterminee") gravite = "moyenne";
+        titre = `Fonction volumineuse : ${nomFn}`;
+        description = `La fonction ${nomFn} concentre beaucoup de logique${nbLignes}, ce qui rend sa lecture et ses modifications plus délicates.`;
+        explication =
+          "Une fonction trop longue cumule souvent plusieurs responsabilités sans prouver que le code est cassé.";
+        correction =
+          "Extrais chaque étape distincte dans une sous-fonction clairement nommée.";
+      } else if (descLower.includes("répétée") || descLower.includes("repetee")) {
+        const matchRep = corpsBrut.match(/r[eé]p[eé]t[eé]e\s+(\d+)\s+fois/i);
+        const nbFois = matchRep ? ` (${matchRep[1]} occurrences)` : "";
+        type = "qualite";
+        if (gravite === "indeterminee") gravite = "moyenne";
+        titre = "Logique répétée plusieurs fois";
+        description = `Un même extrait de code apparaît à plusieurs endroits dans ce fichier${nbFois}.`;
+        explication =
+          "La duplication augmente le risque d'oubli lors d'une mise à jour future.";
+        correction =
+          "Regroupe le comportement répété dans une fonction réutilisable.";
+      } else if (descLower.includes("fixme") || descLower.includes("hack")) {
+        const estHack = descLower.includes("hack");
+        type = "avertissement";
+        if (gravite === "indeterminee") gravite = "moyenne";
+        titre = estHack ? "Contournement temporaire (HACK)" : "Correctif en attente (FIXME)";
+        description = estHack
+          ? "Un commentaire signale une solution de contournement dans ce passage."
+          : "Un commentaire signale un comportement à corriger ultérieurement.";
+        explication =
+          "Ce marqueur ne prouve pas une panne active, mais peut cacher une fragilité.";
+        verification = "Relis ce passage et vérifie si le contournement est toujours nécessaire.";
+      } else if (descLower.includes("todo")) {
+        type = "avertissement";
+        if (gravite === "indeterminee") gravite = "faible";
+        titre = "Tâche restante (TODO)";
+        description = "Un commentaire rappelle une tâche qui n'a pas encore été finalisée.";
+        explication =
+          "Vérifie qu'aucune fonctionnalité attendue ou validation importante n'a été oubliée.";
+        verification = "Confirme s'il faut traiter la tâche, la planifier ou retirer le commentaire.";
+      } else if (descLower.includes("caractères") || descLower.includes("caracteres")) {
+        type = "qualite";
+        if (gravite === "indeterminee") gravite = "faible";
+        titre = "Lisibilité : ligne très longue";
+        description = "Cette ligne dépasse la longueur recommandée pour une lecture confortable.";
+        explication =
+          "Le code fonctionne normalement, mais des lignes plus courtes facilitent les revues.";
+        correction = "Découpe l'expression sur plusieurs lignes ou extrais une variable intermédiaire.";
+      } else {
+        // Ne crée pas de carte générique sans titre compréhensible
+        continue;
+      }
+    } else if (
+      descLower.includes("todo") ||
+      descLower.includes("fixme") ||
+      descLower.includes("hack")
+    ) {
+      type = "avertissement";
+      verification = "Vérifie si ce marqueur de dette technique est toujours d'actualité.";
+    }
+
+    if (!titre || !description) continue;
 
     items.push({
       id: `qual-${i}-${ref.fichier}-${ref.debut ?? 0}`,
@@ -749,32 +980,14 @@ export function parserReponseQualite(
       description,
       explication,
       correction,
-      verifie: false,
-      sourceOutil: "analyser_qualite",
+      verification,
+      verifie: sectionActuelle !== "ia",
+      sourceOutil: sectionActuelle === "ia" ? "analyser_qualite_ia" : "analyser_qualite",
+      sourceType: sectionActuelle === "ia" ? "ia" : "regle",
     });
   }
 
-  // Fallback si la réponse n'a pas de puces mais a des sources
-  if (items.length === 0 && sources.length > 0 && !reponse.toLowerCase().includes("aucun signal")) {
-    sources.forEach((s, idx) => {
-      items.push({
-        id: `qual-src-${idx}`,
-        titre: "Passage à relire",
-        type: "avertissement",
-        gravite: "moyenne",
-        fichier: s.file,
-        ligneDebut: s.start_line,
-        ligneFin: s.end_line,
-        description: "Ce passage a été relevé par l'analyse automatique du code.",
-        explication:
-          "Vérifie manuellement ce fichier pour confirmer s'il nécessite une amélioration.",
-        verifie: false,
-        sourceOutil: "analyser_qualite",
-      });
-    });
-  }
-
-  return { score, nbSignaux, cible, items };
+  return { score, nbSignaux, cible, items: dedoublonnerProblemes(items), couverture };
 }
 
 // Parse la sortie Markdown réelle de `analyser_impact`

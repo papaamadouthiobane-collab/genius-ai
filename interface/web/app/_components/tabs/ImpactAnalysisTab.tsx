@@ -21,6 +21,7 @@ const STYLES_RISQUE: Record<GraviteProbleme, string> = {
   elevee: "border-orange-500/45 bg-orange-500/15 text-orange-300",
   moyenne: "border-amber-500/45 bg-amber-500/15 text-amber-300",
   faible: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+  indeterminee: "border-slate-600/70 bg-slate-800/70 text-slate-300",
 };
 
 // Représentation graphique SVG réelle : cible au centre/gauche reliée aux fichiers dépendants

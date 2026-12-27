@@ -10,6 +10,7 @@ import {
   StatutTestItem,
   TestGenerationProposal,
   TestRunRecord,
+  ZoneATester,
 } from "../../_lib/projectAnalysis";
 
 interface SuggestedTestsTabProps {
@@ -161,6 +162,211 @@ function formatDuration(ms: number): string {
   return `${(ms / 1000).toFixed(2).replace(".", ",")} s`;
 }
 
+function escapeRegExp(valeur: string): string {
+  return valeur.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normaliserChemin(chemin: string): string {
+  return chemin.replace(/\\/g, "/");
+}
+
+function compacterChemin(chemin: string): { compact: string; estCompresse: boolean } {
+  const norm = normaliserChemin(chemin);
+  const parts = norm.split("/").filter(Boolean);
+  if (norm.length <= 44 && parts.length <= 3) {
+    return { compact: norm, estCompresse: false };
+  }
+  if (parts.length >= 2) {
+    const suffixe = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+    return { compact: `…/${suffixe}`, estCompresse: true };
+  }
+  return { compact: norm, estCompresse: norm.length > 44 };
+}
+
+function extraireInfoZone(
+  zone: ZoneATester,
+  suggestionsGlobales: string[]
+): {
+  titreMethode: string;
+  estMethode: boolean;
+  cheminNorm: string;
+  cheminCompact: string;
+  cheminEstCompresse: boolean;
+  scenarios: string[];
+  detailRaison: string | null;
+} {
+  const cheminNorm = normaliserChemin(zone.file);
+  const { compact: cheminCompact, estCompresse: cheminEstCompresse } =
+    compacterChemin(cheminNorm);
+  const nomFichier = cheminNorm.split("/").pop() || cheminNorm;
+
+  const raisonTrim = zone.raison.trim();
+  const matchMethode = raisonTrim.match(
+    /(?:m[eé]thode|fonction)\s+['"]([^'"]+)['"]/i
+  );
+  const nomBrut = matchMethode ? matchMethode[1].trim() : "";
+  const nomSansParens = nomBrut.replace(/\(\)$/, "");
+  const estMethode = Boolean(nomSansParens);
+  const titreMethode = estMethode ? `${nomSansParens}()` : nomFichier;
+
+  // Extrait les vrais scénarios issus de suggestions_globales correspondant à ce fichier / cette méthode
+  const prefixeFichier = `${cheminNorm} :`;
+  const regexMethode = estMethode
+    ? new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(nomSansParens)}(?![A-Za-z0-9])`, "i")
+    : null;
+
+  const scenarios: string[] = [];
+  for (const raw of suggestionsGlobales) {
+    const sugNorm = raw.trim();
+    const matchPrefixe =
+      sugNorm.startsWith(prefixeFichier) ||
+      normaliserChemin(sugNorm).startsWith(prefixeFichier);
+    if (!matchPrefixe) continue;
+
+    const indexSep = sugNorm.indexOf(" : ");
+    if (indexSep === -1) continue;
+    const texteScenario = sugNorm.slice(indexSep + 3).trim();
+    if (!texteScenario) continue;
+    if (regexMethode && !regexMethode.test(texteScenario)) continue;
+    if (!scenarios.includes(texteScenario)) {
+      scenarios.push(texteScenario);
+    }
+  }
+
+  // Conserve toute raison non redondante sans répéter le long chemin déjà affiché
+  const estRaisonGeneriqueMethode =
+    /^m[eé]thode\s+['"][^'"]+['"]\s+d[eé]tect[eé]e\s+dans\s+['"][^'"]+['"]$/i.test(
+      raisonTrim
+    ) ||
+    /^m[eé]thode\s+['"][^'"]+['"]\s+d[eé]tect[eé]e\s+dans\s+le\s+fichier\s+cible$/i.test(
+      raisonTrim
+    );
+
+  const detailRaison =
+    !estRaisonGeneriqueMethode && raisonTrim ? raisonTrim : null;
+
+  return {
+    titreMethode,
+    estMethode,
+    cheminNorm,
+    cheminCompact,
+    cheminEstCompresse,
+    scenarios,
+    detailRaison,
+  };
+}
+
+function ZoneATesterCard({
+  zone,
+  suggestionsGlobales,
+  onOuvrirSource,
+}: {
+  zone: ZoneATester;
+  suggestionsGlobales: string[];
+  onOuvrirSource: (source: Source) => void;
+}) {
+  const [afficherCheminComplet, setAfficherCheminComplet] = useState(false);
+  const info = extraireInfoZone(zone, suggestionsGlobales);
+  const libelleLigne =
+    zone.end_line !== zone.start_line
+      ? `Lignes ${zone.start_line}–${zone.end_line}`
+      : `Ligne ${zone.start_line}`;
+
+  const ouvrirZone = () =>
+    onOuvrirSource({
+      file: zone.file,
+      start_line: zone.start_line,
+      end_line: zone.end_line,
+      outil: "suggerer_tests",
+    });
+
+  return (
+    <article className="flex h-full min-w-0 flex-col gap-3 overflow-hidden rounded-xl border border-slate-700/60 bg-slate-950/60 p-4 transition hover:border-emerald-400/50">
+      {/* En-tête : nom de la méthode (titre principal) + badge de ligne */}
+      <div className="flex min-w-0 items-start justify-between gap-2.5">
+        <button
+          type="button"
+          onClick={ouvrirZone}
+          className="min-w-0 flex-1 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 rounded"
+        >
+          <p className="break-words font-mono text-sm font-semibold leading-snug text-emerald-300 hover:underline">
+            {info.titreMethode}
+          </p>
+        </button>
+        <span className="shrink-0 rounded-md border border-cyan-500/35 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-cyan-200">
+          {libelleLigne}
+        </span>
+      </div>
+
+      {/* Chemin du fichier compact avec ellipsis + affichage complet à la demande */}
+      <div className="flex min-w-0 flex-wrap items-start gap-x-2 gap-y-1 text-[11px] text-slate-400">
+        <span
+          title={info.cheminNorm}
+          className={
+            afficherCheminComplet
+              ? "min-w-0 max-w-full break-all font-mono text-slate-300"
+              : "min-w-0 max-w-full truncate font-mono text-slate-400"
+          }
+        >
+          {afficherCheminComplet ? info.cheminNorm : info.cheminCompact}
+        </span>
+        {(info.cheminEstCompresse || info.cheminNorm.length > 36) && (
+          <button
+            type="button"
+            onClick={() => setAfficherCheminComplet((prev) => !prev)}
+            className="shrink-0 text-[11px] font-medium text-cyan-300 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 rounded"
+          >
+            {afficherCheminComplet ? "Réduire" : "Chemin complet"}
+          </button>
+        )}
+      </div>
+
+      {/* Zone clairement identifiable pour le scénario de test proposé */}
+      <div className="min-w-0 rounded-lg border border-slate-800 bg-slate-900/65 px-3 py-2.5">
+        <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+          {info.scenarios.length > 0
+            ? info.scenarios.length > 1
+              ? "Scénarios de test proposés"
+              : "Scénario de test proposé"
+            : "Contexte détecté"}
+        </p>
+
+        {info.scenarios.length > 0 ? (
+          <ul className="list-disc space-y-1 pl-4 text-xs leading-relaxed text-slate-200 marker:text-cyan-400">
+            {info.scenarios.map((scenario, sIdx) => (
+              <li key={sIdx} className="break-words">
+                {scenario}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="break-words text-xs leading-relaxed text-slate-300">
+            {info.detailRaison ??
+              "Méthode détectée dans ce fichier (à couvrir par un test adapté)."}
+          </p>
+        )}
+
+        {info.scenarios.length > 0 && info.detailRaison && (
+          <p className="mt-2 break-words border-t border-slate-800 pt-2 text-[11px] leading-relaxed text-slate-400">
+            {info.detailRaison}
+          </p>
+        )}
+      </div>
+
+      {/* Pied de carte : accès rapide à l'extrait source */}
+      <div className="mt-auto flex items-center justify-end pt-0.5">
+        <button
+          type="button"
+          onClick={ouvrirZone}
+          className="text-xs font-medium text-cyan-300 transition hover:text-cyan-200 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 rounded"
+        >
+          Ouvrir le code →
+        </button>
+      </div>
+    </article>
+  );
+}
+
 export function SuggestedTestsTab({
   repoId,
   projectName,
@@ -198,6 +404,7 @@ export function SuggestedTestsTab({
 }: SuggestedTestsTabProps) {
   const [fichierCible, setFichierCible] = useState(fichiers[0] ?? "");
   const [selectedRunner, setSelectedRunner] = useState("");
+  const [resultatsProjetOuverts, setResultatsProjetOuverts] = useState(false);
   const cibleActive = fichierCible || fichiers[0] || "";
 
   const availablePlans = inspection?.execution_plan
@@ -648,32 +855,86 @@ export function SuggestedTestsTab({
       </section>
 
       {/* =================================================================
-          2. SUGGESTIONS DE TESTS (conservées telles quelles)
+          2. SUGGESTIONS DE TESTS — PLAN GLOBAL
          ================================================================= */}
-      <div className="rounded-2xl border border-emerald-500/35 bg-slate-950/60 p-4">
-        <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-          <div>
-            <h4 className="text-sm font-bold text-slate-100">
-              Plan de tests global suggéré
-            </h4>
-            <p className="mt-0.5 text-xs text-slate-400">
-              Liste statique des zones et scénarios à tester pour{" "}
-              <code className="font-mono text-cyan-300">{repoId}</code> ({nbSuggeresTotal}{" "}
-              suggestion{nbSuggeresTotal > 1 ? "s" : ""}).
+      <section
+        aria-labelledby="titre-plan-tests-global"
+        className="rounded-2xl border border-emerald-500/30 bg-gradient-to-br from-slate-900/90 via-slate-950/85 to-cyan-950/25 p-5 shadow-lg transition-colors"
+      >
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="min-w-0 flex-1 space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+                Plan global
+              </span>
+              <h4
+                id="titre-plan-tests-global"
+                className="text-base font-bold tracking-tight text-slate-100"
+              >
+                Plan de tests global suggéré
+              </h4>
+            </div>
+
+            <p className="max-w-2xl text-xs leading-relaxed text-slate-400">
+              Analyse statique de l&apos;ensemble du projet pour repérer les tests
+              existants, les méthodes à couvrir et les scénarios recommandés.
             </p>
+
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <span
+                title={projectName || repoId}
+                className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-slate-700/70 bg-slate-900/80 px-2.5 py-1 text-[11px] text-slate-300"
+              >
+                <span className="shrink-0 text-slate-500">Projet :</span>
+                <span className="truncate font-mono font-medium text-cyan-300">
+                  {projectName || repoId}
+                </span>
+              </span>
+
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 font-mono text-[11px] font-medium text-cyan-200">
+                {nbSuggeresTotal} suggestion{nbSuggeresTotal > 1 ? "s" : ""}
+              </span>
+            </div>
           </div>
+
           <button
             type="button"
             disabled={chargementProjet || !repoId}
-            onClick={onLancerTestsProjet}
-            className="shrink-0 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 px-5 py-2.5 text-xs font-semibold text-white transition hover:from-emerald-400 hover:to-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+            onClick={() => {
+              setResultatsProjetOuverts(false);
+              onLancerTestsProjet();
+            }}
+            className="inline-flex w-full shrink-0 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 px-5 py-3 text-xs font-semibold text-white shadow-md shadow-emerald-950/40 transition-all duration-200 hover:-translate-y-0.5 hover:from-emerald-400 hover:to-cyan-400 hover:shadow-lg hover:shadow-emerald-500/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/70 active:translate-y-0 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:translate-y-0 sm:w-auto sm:text-sm"
           >
-            {chargementProjet
-              ? "Analyse du projet…"
-              : "Suggérer des tests pour tout le projet"}
+            {chargementProjet ? (
+              <span
+                className="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent"
+                aria-hidden="true"
+              />
+            ) : (
+              <svg
+                className="h-4 w-4 shrink-0"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M9 11l3 3L22 4" />
+                <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+              </svg>
+            )}
+            <span>
+              {chargementProjet
+                ? "Analyse du projet…"
+                : "Suggérer des tests pour tout le projet"}
+            </span>
           </button>
         </div>
-      </div>
+      </section>
 
       {erreurProjet && (
         <div
@@ -692,112 +953,199 @@ export function SuggestedTestsTab({
       )}
 
       {!chargementProjet && resultatProjet && (
-        <div className="space-y-4 rounded-2xl border border-emerald-500/30 bg-slate-950/50 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-            <h5 className="text-sm font-bold text-emerald-300">
-              Résultats du plan de tests global suggéré
-            </h5>
-            <span className="rounded-full border border-cyan-500/40 bg-cyan-500/15 px-3 py-1 font-mono text-xs text-cyan-200">
-              {resultatProjet.nb_fichiers_analyses} fichier
-              {resultatProjet.nb_fichiers_analyses > 1 ? "s" : ""} analysé
-              {resultatProjet.nb_fichiers_analyses > 1 ? "s" : ""}
+        <section
+          aria-labelledby="titre-resultats-plan-global"
+          className="overflow-hidden rounded-2xl border border-emerald-500/30 bg-slate-950/55 shadow-md"
+        >
+          {/* En-tête cliquable (titre + résumé toujours visibles, même replié) */}
+          <button
+            type="button"
+            aria-expanded={resultatsProjetOuverts}
+            aria-controls="contenu-resultats-plan-global"
+            onClick={() => setResultatsProjetOuverts((prev) => !prev)}
+            className="flex w-full flex-col gap-3 p-4 text-left transition-colors duration-200 hover:bg-slate-900/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-400/60 sm:flex-row sm:items-center sm:justify-between sm:p-5"
+          >
+            <div className="min-w-0 flex-1 space-y-2">
+              <h5
+                id="titre-resultats-plan-global"
+                className="text-sm font-bold text-emerald-300"
+              >
+                Résultats du plan de tests global suggéré
+              </h5>
+
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="rounded-full border border-cyan-500/35 bg-cyan-500/10 px-2.5 py-0.5 font-mono text-cyan-200">
+                  {resultatProjet.nb_fichiers_analyses} fichier
+                  {resultatProjet.nb_fichiers_analyses > 1 ? "s" : ""} analysé
+                  {resultatProjet.nb_fichiers_analyses > 1 ? "s" : ""}
+                </span>
+                <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-emerald-200">
+                  {resultatProjet.suggestions_globales.length} scénario
+                  {resultatProjet.suggestions_globales.length > 1 ? "s" : ""} proposé
+                  {resultatProjet.suggestions_globales.length > 1 ? "s" : ""}
+                </span>
+                <span className="rounded-full border border-slate-700/80 bg-slate-900/70 px-2.5 py-0.5 font-mono text-slate-300">
+                  {resultatProjet.zones_a_tester.length} zone
+                  {resultatProjet.zones_a_tester.length > 1 ? "s" : ""}
+                </span>
+                <span className="rounded-full border border-slate-700/80 bg-slate-900/70 px-2.5 py-0.5 font-mono text-slate-300">
+                  {resultatProjet.tests_existants.length} test
+                  {resultatProjet.tests_existants.length > 1 ? "s" : ""} existant
+                  {resultatProjet.tests_existants.length > 1 ? "s" : ""}
+                </span>
+              </div>
+            </div>
+
+            <span className="inline-flex shrink-0 items-center gap-1.5 self-start rounded-xl border border-slate-700/70 bg-slate-900/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-cyan-400/50 sm:self-center">
+              <span>{resultatsProjetOuverts ? "Réduire" : "Développer"}</span>
+              <svg
+                className={`h-4 w-4 text-cyan-300 transition-transform duration-300 ease-in-out ${
+                  resultatsProjetOuverts ? "rotate-180" : ""
+                }`}
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <polyline points="6 9 12 15 18 9" />
+              </svg>
             </span>
-          </div>
+          </button>
 
-          {resultatProjetVide ? (
-            <div className="rounded-xl border border-dashed border-slate-700/70 bg-slate-950/40 p-6 text-center text-xs text-slate-400">
-              Aucune suggestion trouvée
-            </div>
-          ) : (
-            <div className="space-y-5">
-              <div className="rounded-2xl border border-slate-700/60 bg-slate-950/55 p-4">
-                <h6 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Tests existants ({resultatProjet.tests_existants.length})
-                </h6>
-                {resultatProjet.tests_existants.length === 0 ? (
-                  <p className="text-xs text-slate-500">Aucun test existant</p>
-                ) : (
-                  <div className="flex flex-wrap gap-2">
-                    {resultatProjet.tests_existants.map((testFile) => (
-                      <button
-                        key={testFile}
-                        type="button"
-                        onClick={() =>
-                          onOuvrirSource({
-                            file: testFile,
-                            start_line: 1,
-                            end_line: 1,
-                            outil: "suggerer_tests",
-                          })
-                        }
-                        className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 font-mono text-xs text-emerald-300 transition hover:border-emerald-400"
-                      >
-                        {testFile}
-                      </button>
-                    ))}
+          {/* Contenu pliable avec transition fluide (sans hauteur fixe qui coupe les éléments) */}
+          <div
+            id="contenu-resultats-plan-global"
+            aria-hidden={!resultatsProjetOuverts}
+            className={`grid transition-[grid-template-rows,opacity] duration-300 ease-in-out ${
+              resultatsProjetOuverts
+                ? "visible grid-rows-[1fr] opacity-100"
+                : "invisible grid-rows-[0fr] opacity-0"
+            }`}
+          >
+            <div className="overflow-hidden">
+              <div className="border-t border-slate-800/90 p-4 sm:p-5">
+                {resultatProjetVide ? (
+                  <div className="rounded-xl border border-dashed border-slate-700/70 bg-slate-950/40 p-6 text-center text-xs text-slate-400">
+                    Aucune suggestion trouvée
                   </div>
-                )}
-              </div>
-
-              <div className="space-y-2.5">
-                <h6 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Zones à tester ({resultatProjet.zones_a_tester.length})
-                </h6>
-                {resultatProjet.zones_a_tester.length === 0 ? (
-                  <p className="text-xs text-slate-500">
-                    Aucune zone spécifique détectée.
-                  </p>
                 ) : (
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    {resultatProjet.zones_a_tester.map((zone, idx) => (
-                      <button
-                        key={`${zone.file}-${zone.start_line}-${idx}`}
-                        type="button"
-                        onClick={() =>
-                          onOuvrirSource({
-                            file: zone.file,
-                            start_line: zone.start_line,
-                            end_line: zone.end_line,
-                            outil: "suggerer_tests",
-                          })
-                        }
-                        className="rounded-xl border border-slate-700/60 bg-slate-950/60 p-3 text-left transition hover:border-emerald-400/50"
-                      >
-                        <p className="font-mono text-xs font-semibold text-emerald-300">
-                          {zone.file}:{zone.start_line}
-                          {zone.end_line !== zone.start_line ? `-${zone.end_line}` : ""}
-                        </p>
-                        <p className="mt-1 text-xs text-slate-300">{zone.raison}</p>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="space-y-2.5">
-                <h6 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Suggestions globales ({resultatProjet.suggestions_globales.length})
-                </h6>
-                {resultatProjet.suggestions_globales.length === 0 ? (
-                  <p className="text-xs text-slate-500">Aucune suggestion trouvée</p>
-                ) : (
-                  <ul className="list-disc space-y-2 pl-5 text-xs leading-relaxed text-slate-200 marker:text-cyan-400">
-                    {resultatProjet.suggestions_globales.map((suggestion, idx) => (
-                      <li key={`sg-${idx}`} className="pr-2">
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <span className="min-w-0 flex-1">{suggestion}</span>
-                          <span className="shrink-0 rounded-full border border-cyan-500/40 bg-cyan-500/15 px-2 py-0.5 text-[10px] font-medium text-cyan-300">
-                            Suggéré
-                          </span>
+                  <div className="space-y-5">
+                    {/* Tests existants */}
+                    <div className="rounded-2xl border border-slate-700/60 bg-slate-950/55 p-4">
+                      <h6 className="mb-2.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
+                        Tests existants ({resultatProjet.tests_existants.length})
+                      </h6>
+                      {resultatProjet.tests_existants.length === 0 ? (
+                        <p className="text-xs text-slate-500">Aucun test existant</p>
+                      ) : (
+                        <div className="flex max-h-48 flex-wrap gap-2 overflow-y-auto pr-1">
+                          {resultatProjet.tests_existants.map((testFile) => (
+                            <button
+                              key={testFile}
+                              type="button"
+                              title={testFile}
+                              onClick={() =>
+                                onOuvrirSource({
+                                  file: testFile,
+                                  start_line: 1,
+                                  end_line: 1,
+                                  outil: "suggerer_tests",
+                                })
+                              }
+                              className="max-w-full break-all rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-left font-mono text-xs text-emerald-300 transition hover:border-emerald-400"
+                            >
+                              {testFile}
+                            </button>
+                          ))}
                         </div>
-                      </li>
-                    ))}
-                  </ul>
+                      )}
+                    </div>
+
+                    {/* Zones à tester */}
+                    <div className="space-y-3">
+                      <h6 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                        Zones à tester ({resultatProjet.zones_a_tester.length})
+                      </h6>
+                      {resultatProjet.zones_a_tester.length === 0 ? (
+                        <p className="text-xs text-slate-500">
+                          Aucune zone spécifique détectée.
+                        </p>
+                      ) : (
+                        <div className="grid max-h-[38rem] grid-cols-1 gap-3 overflow-y-auto pr-1 md:grid-cols-2">
+                          {resultatProjet.zones_a_tester.map((zone, idx) => (
+                            <ZoneATesterCard
+                              key={`${zone.file}-${zone.start_line}-${idx}`}
+                              zone={zone}
+                              suggestionsGlobales={resultatProjet.suggestions_globales}
+                              onOuvrirSource={onOuvrirSource}
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Scénarios de tests suggérés */}
+                    <div className="space-y-2.5">
+                      <h6 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                        Scénarios de tests suggérés (
+                        {resultatProjet.suggestions_globales.length})
+                      </h6>
+                      {resultatProjet.suggestions_globales.length === 0 ? (
+                        <p className="text-xs text-slate-500">
+                          Aucune suggestion trouvée
+                        </p>
+                      ) : (
+                        <ul className="max-h-96 space-y-2 overflow-y-auto pr-1 text-xs leading-relaxed text-slate-200">
+                          {resultatProjet.suggestions_globales.map((suggestion, idx) => {
+                            const sep = suggestion.indexOf(" : ");
+                            const aPrefixeFichier =
+                              sep > 0 && !suggestion.slice(0, sep).includes(" ");
+                            const fichierSug = aPrefixeFichier
+                              ? normaliserChemin(suggestion.slice(0, sep))
+                              : null;
+                            const texteSug = aPrefixeFichier
+                              ? suggestion.slice(sep + 3)
+                              : suggestion;
+                            const compact = fichierSug
+                              ? compacterChemin(fichierSug).compact
+                              : null;
+
+                            return (
+                              <li
+                                key={`sg-${idx}`}
+                                className="flex flex-col gap-2 rounded-xl border border-slate-800 bg-slate-900/55 px-3.5 py-2.5 sm:flex-row sm:items-start sm:justify-between"
+                              >
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  {fichierSug && compact && (
+                                    <span
+                                      title={fichierSug}
+                                      className="inline-block max-w-full truncate rounded-md border border-slate-700/70 bg-slate-950/70 px-2 py-0.5 font-mono text-[10px] text-slate-300"
+                                    >
+                                      {compact}
+                                    </span>
+                                  )}
+                                  <p className="break-words text-xs text-slate-200">
+                                    {texteSug}
+                                  </p>
+                                </div>
+                                <span className="shrink-0 self-start rounded-full border border-cyan-500/40 bg-cyan-500/15 px-2 py-0.5 text-[10px] font-medium text-cyan-300">
+                                  Suggéré
+                                </span>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  </div>
                 )}
               </div>
             </div>
-          )}
-        </div>
+          </div>
+        </section>
       )}
 
       {/* Plan de tests ciblé par fichier */}

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import re
+
 from agent.tools.search import chercher_code
+
+REGEX_REPO_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 
 # Nombre maximal d'extraits récupérés pour contextualiser une erreur
 NB_EXTRAITS_ERREUR = 5
@@ -28,7 +32,7 @@ def analyser_erreur(repo_id: str, message_erreur: str) -> dict:
         }
     """
     message_nettoye = (message_erreur or "").strip()
-    if not repo_id or not message_nettoye:
+    if not repo_id or not REGEX_REPO_ID.fullmatch(repo_id) or not message_nettoye:
         return {
             "message_erreur": message_nettoye,
             "extraits_pertinents": [],

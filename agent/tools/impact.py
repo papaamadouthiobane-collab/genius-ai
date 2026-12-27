@@ -6,6 +6,9 @@ import os
 import re
 from pathlib import Path
 
+# Validation stricte de repo_id
+REGEX_REPO_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+
 # Dossier racine du dépôt analysé
 DOSSIER_DEMO_REPO = Path("demo-repo")
 
@@ -205,12 +208,21 @@ def _compiler_motifs(symboles: dict[str, list[str]]) -> list[tuple[re.Pattern[st
     return motifs
 
 
-def _resoudre_dossier_repo(repo_id: str) -> Path:
-    """Retourne demo-repo-{repo_id}/ si ce dossier existe, sinon demo-repo/."""
-    if repo_id and re.fullmatch(r"[A-Za-z0-9_-]+", repo_id):
-        candidat = Path(f"demo-repo-{repo_id}").resolve()
-        if candidat.is_dir():
-            return candidat
+def _est_fichier_env_sensible(path_or_name: str) -> bool:
+    """Retourne True pour .env et .env.* sauf .env.example."""
+    name = Path(path_or_name.replace("\\", "/")).name.lower()
+    if name == ".env.example":
+        return False
+    return name == ".env" or name.startswith(".env.")
+
+
+def _resoudre_dossier_repo(repo_id: str) -> Path | None:
+    """Retourne demo-repo-{repo_id}/ si ce dossier existe, sinon demo-repo/ (None si repo_id invalide)."""
+    if not repo_id or not REGEX_REPO_ID.fullmatch(repo_id):
+        return None
+    candidat = Path(f"demo-repo-{repo_id}").resolve()
+    if candidat.is_dir():
+        return candidat
     return DOSSIER_DEMO_REPO.resolve()
 
 
@@ -232,14 +244,20 @@ def analyser_impact(repo_id: str, fichier_cible: str) -> dict:
         }
     """
     cible_norm = (fichier_cible or "").strip().replace("\\", "/").lstrip("./")
-    if not cible_norm:
+    if not cible_norm or _est_fichier_env_sensible(cible_norm):
         return {
-            "fichier_cible": "",
+            "fichier_cible": "" if not cible_norm else cible_norm,
             "fichiers_impactes": [],
             "nb_impactes": 0,
         }
 
     racine_demo = _resoudre_dossier_repo(repo_id)
+    if racine_demo is None:
+        return {
+            "fichier_cible": cible_norm,
+            "fichiers_impactes": [],
+            "nb_impactes": 0,
+        }
     chemin_cible = (racine_demo / cible_norm).resolve()
     if not racine_demo.is_dir() or not chemin_cible.is_relative_to(racine_demo):
         return {
@@ -264,6 +282,8 @@ def analyser_impact(repo_id: str, fichier_cible: str) -> dict:
         dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
 
         for filename in sorted(filenames):
+            if _est_fichier_env_sensible(filename):
+                continue
             if filename.lower().endswith(IGNORED_EXTENSIONS):
                 continue
 

@@ -58,14 +58,6 @@ const ETAPES_ANALYSE = [
 // Étapes affichées pendant l'upload et l'indexation d'un ZIP
 const ETAPES_UPLOAD = ["Envoi", "Extraction", "Indexation", "Prêt"];
 
-// Dépôt par défaut présent dès la première visite
-const DEPOT_PAR_DEFAUT: DepotInfo = {
-  repo_id: "test1",
-  nom: "demo-repo (test1)",
-  nb_fichiers: 0,
-  date: "",
-};
-
 // Formate une date ISO pour l'affichage compact dans la sidebar
 function formaterDateCourte(isoDate?: string): string {
   const date = isoDate ? new Date(isoDate) : new Date();
@@ -1066,6 +1058,7 @@ function IconeLune({ className = "h-4 w-4" }: { className?: string }) {
 export default function Home() {
   const inputZipRef = useRef<HTMLInputElement>(null);
   const finConversationRef = useRef<HTMLDivElement>(null);
+  const ligneSurligneeRef = useRef<HTMLDivElement>(null);
   const triggerSuppressionRef = useRef<HTMLElement | null>(null);
   const notificationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chatPollTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -1077,8 +1070,8 @@ export default function Home() {
   } | null>(null);
   const notificationSeqRef = useRef(0);
 
-  const [repoId, setRepoId] = useState("test1");
-  const [depots, setDepots] = useState<DepotInfo[]>([DEPOT_PAR_DEFAUT]);
+  const [repoId, setRepoId] = useState("");
+  const [depots, setDepots] = useState<DepotInfo[]>([]);
   const [historiques, setHistoriques] = useState<Record<string, MessageConversation[]>>({});
   const [analysesParDepot, setAnalysesParDepot] = useState<Record<string, PersistedAnalysis[]>>({});
   const [activeJobsParDepot, setActiveJobsParDepot] = useState<Record<string, PersistedJob[]>>({});
@@ -1193,8 +1186,21 @@ export default function Home() {
   const [chargementFichier, setChargementFichier] = useState(false);
   const [erreurFichier, setErreurFichier] = useState<string | null>(null);
 
+  // Fait défiler automatiquement le panneau de code jusqu'à la première ligne surlignée
+  useEffect(() => {
+    if (!sourceActive || chargementFichier || erreurFichier) return;
+    const raf = requestAnimationFrame(() => {
+      ligneSurligneeRef.current?.scrollIntoView({
+        block: "center",
+        behavior: "smooth",
+      });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [sourceActive, chargementFichier, erreurFichier, contenuFichier]);
+
   // Recharge l'arborescence pour synchroniser nb_fichiers, nb_chunks et les 6 onglets
   const chargerArborescenceSilencieuse = async (idDepot: string) => {
+    if (!idDepot) return;
     setChargementTree(true);
     setErreurTree(null);
     try {
@@ -1327,6 +1333,12 @@ export default function Home() {
   // Restaure l'état complet persisté d'un projet depuis le serveur (SQLite + fichiers)
   const restaurerProjetServeur = useCallback(
     async (idDepot: string, afficherLoader = true): Promise<boolean> => {
+      if (!idDepot) {
+        if (afficherLoader) {
+          setRestaurationEnCours(false);
+        }
+        return false;
+      }
       if (afficherLoader) {
         setRestaurationEnCours(true);
       }
@@ -1491,15 +1503,30 @@ export default function Home() {
         if (!actif) return;
 
         const projects = Array.isArray(listData.projects) ? listData.projects : [];
-        if (projects.length > 0) {
-          setDepots(projects);
-        }
+        const projetsValides = projects.filter(
+          (p) => !(p.repo_id === "test1" && (p.nb_chunks ?? 0) === 0 && p.nb_fichiers === 0)
+        );
+        setDepots(projetsValides);
 
         const existsPreferred =
-          preferredRepo && projects.some((p) => p.repo_id === preferredRepo);
+          preferredRepo && projetsValides.some((p) => p.repo_id === preferredRepo);
         const cible = existsPreferred
           ? preferredRepo
-          : projects[0]?.repo_id ?? "test1";
+          : projetsValides[0]?.repo_id ?? "";
+
+        if (!cible) {
+          setRepoId("");
+          setTreeData(null);
+          setProjetCharge(null);
+          setNomArchive(null);
+          setAfficherResultatsProjet(false);
+          if (preferredRepo && preferredRepo !== "test1") {
+            setErreurRestauration(
+              `Le dernier projet sélectionné (« ${preferredRepo} ») est introuvable sur le serveur. Veuillez importer un projet ZIP.`
+            );
+          }
+          return;
+        }
 
         if (preferredRepo && !existsPreferred) {
           setErreurRestauration(
@@ -1945,9 +1972,8 @@ export default function Home() {
     }
 
     const restants = depots.filter((d) => d.repo_id !== depot.repo_id);
-    const nouveauxDepots = restants.length > 0 ? restants : [DEPOT_PAR_DEFAUT];
 
-    setDepots(nouveauxDepots);
+    setDepots(restants);
     setHistoriques((prev) => {
       const next = { ...prev };
       delete next[depot.repo_id];
@@ -1961,7 +1987,18 @@ export default function Home() {
     dernierSupprimeRef.current = null;
 
     if (depot.repo_id === repoId) {
-      handleSelectionnerDepot(nouveauxDepots[0]);
+      if (restants.length > 0) {
+        handleSelectionnerDepot(restants[0]);
+      } else {
+        setRepoId("");
+        setTreeData(null);
+        setProjetCharge(null);
+        setNomArchive(null);
+        setAfficherResultatsProjet(false);
+        setReponse(null);
+        setSources([]);
+        setOutilUtilise(null);
+      }
     }
 
     afficherNotification(
@@ -2004,23 +2041,24 @@ export default function Home() {
     }
 
     dernierSupprimeRef.current = null;
-    setDepots([DEPOT_PAR_DEFAUT]);
+    setDepots([]);
     setHistoriques({});
     setAnalysesParDepot({});
     setActiveJobsParDepot({});
-    setRepoId("test1");
+    setRepoId("");
+    setTreeData(null);
     setTraitementSelectionneId(null);
     setReponse(null);
     setSources([]);
     setOutilUtilise(null);
     setProjetCharge(null);
     setNomArchive(null);
+    setAfficherResultatsProjet(false);
     setFiltreDepots("");
     setFiltreHistorique("");
     setErreur(null);
     setErreurUpload(null);
     setQuestion("");
-    void restaurerProjetServeur("test1", false);
 
     afficherNotification(
       "succes",
@@ -2045,6 +2083,10 @@ export default function Home() {
 
   // Lance une question via POST /chat/async (persistée en SQLite, reprise auto après refresh)
   const executerQuestionAgent = async (questionBrute: string) => {
+    if (!repoId) {
+      setErreur("Veuillez d'abord envoyer un projet ZIP avant de lancer une analyse.");
+      return;
+    }
     const questionNettoyee = questionBrute.trim();
     if (!questionNettoyee) {
       setErreur("Veuillez saisir une question sur le projet avant d'analyser.");
@@ -2202,6 +2244,10 @@ export default function Home() {
 
   // Charge l'arborescence du projet actif via GET /repo/{repoId}/tree
   const handleVoirArborescence = async () => {
+    if (!repoId) {
+      setErreurTree("Veuillez d'abord envoyer un projet ZIP.");
+      return;
+    }
     setTreeOuvert(true);
     setChargementTree(true);
     setErreurTree(null);
@@ -2236,6 +2282,7 @@ export default function Home() {
 
   // Ouvre le panneau latéral et charge le fichier via GET /repo/{repoId}/file?path=...
   const handleOuvrirSource = async (source: Source) => {
+    if (!repoId) return;
     const outilSource = source.outil ?? outilUtilise ?? undefined;
     setSourceActive({
       ...source,
@@ -2941,13 +2988,15 @@ export default function Home() {
             className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-orange-500/40 bg-orange-500/10 px-4 py-2.5 text-xs text-orange-300"
           >
             <span>{erreurRestauration}</span>
-            <button
-              type="button"
-              onClick={() => void restaurerProjetServeur(repoId, true)}
-              className="shrink-0 rounded-lg border border-orange-500/40 bg-slate-900/70 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-cyan-400/60"
-            >
-              Réessayer
-            </button>
+            {repoId && (
+              <button
+                type="button"
+                onClick={() => void restaurerProjetServeur(repoId, true)}
+                className="shrink-0 rounded-lg border border-orange-500/40 bg-slate-900/70 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-cyan-400/60"
+              >
+                Réessayer
+              </button>
+            )}
           </div>
         )}
 
@@ -3141,11 +3190,11 @@ export default function Home() {
               <span className="gold-dot h-2 w-2 rounded-full" />
               <span className="text-slate-400">Projet actif :</span>
               <span className="rounded-lg border border-slate-700/70 bg-slate-950/70 px-2.5 py-1 font-mono font-medium text-cyan-300">
-                {repoId}
+                {repoId || "Aucun projet — envoyez un ZIP"}
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {!afficherResultatsProjet && !projetCharge && (
+              {repoId && !afficherResultatsProjet && !projetCharge && (
                 <button
                   type="button"
                   onClick={() => {
@@ -3164,8 +3213,9 @@ export default function Home() {
               )}
               <button
                 type="button"
+                disabled={!repoId}
                 onClick={() => void handleVoirArborescence()}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-950/60 px-3.5 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-400/60 hover:bg-slate-800 hover:text-cyan-200"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/70 bg-slate-950/60 px-3.5 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-400/60 hover:bg-slate-800 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <IconeFichier className="h-3.5 w-3.5 text-cyan-400" />
                 <span>Voir l&apos;arborescence</span>
@@ -3188,12 +3238,12 @@ export default function Home() {
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
               placeholder="Pose ta question sur le projet Laravel..."
-              disabled={chargement}
+              disabled={chargement || !repoId}
               className="flex-1 rounded-xl border border-slate-700/60 bg-slate-950/70 px-4 py-3.5 text-sm text-slate-100 placeholder-slate-400 outline-none transition focus:border-cyan-400/70 focus:ring-2 focus:ring-cyan-500/30 disabled:opacity-60 sm:text-base"
             />
             <button
               type="submit"
-              disabled={chargement}
+              disabled={chargement || !repoId}
               className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-blue-500 to-cyan-500 px-7 py-3.5 text-sm font-semibold text-white shadow-lg shadow-blue-500/20 transition duration-200 hover:from-blue-400 hover:to-cyan-400 hover:shadow-[0_0_24px_rgba(34,211,238,0.45)] focus:outline-none focus:ring-2 focus:ring-cyan-400/60 disabled:cursor-not-allowed disabled:opacity-60 sm:text-base"
             >
               {chargement ? "Analyse..." : "Analyser"}
@@ -3738,7 +3788,7 @@ export default function Home() {
 
         {/* Section « Résultats du projet » (6 onglets) affichée automatiquement après import ZIP */}
         <div ref={resultatsAnchorRef} />
-        {(afficherResultatsProjet || projetCharge !== null) && (
+        {Boolean(repoId) && (afficherResultatsProjet || projetCharge !== null) && (
           <ProjectResultsTabs
             key={repoId}
             apiUrl={API_URL}
@@ -3899,6 +3949,11 @@ export default function Home() {
                       return (
                         <div
                           key={numeroLigne}
+                          ref={
+                            numeroLigne === sourceActive.start_line
+                              ? ligneSurligneeRef
+                              : undefined
+                          }
                           className={`flex rounded-sm px-2 transition-colors duration-300 ${
                             estSurlignee
                               ? estErreur

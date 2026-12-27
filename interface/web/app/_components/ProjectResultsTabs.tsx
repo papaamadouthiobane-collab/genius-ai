@@ -20,10 +20,10 @@ import {
   TestRunRecord,
   TreeResponse,
   calculerLangages,
+  construireRapportQualiteDepuisResult,
   construireResultatTestsDepuisApi,
   detecterFrameworksDansManifestes,
   parserReponseImpact,
-  parserReponseQualite,
   parserReponseTests,
 } from "../_lib/projectAnalysis";
 import { OverviewTab } from "./tabs/OverviewTab";
@@ -147,9 +147,18 @@ export function ProjectResultsTabs({
   const qualiteEntry = latestByType.quality;
   const parsedQualite = useMemo(() => {
     if (!qualiteEntry || qualiteEntry.status !== "completed") {
-      return { score: null, cible: null, items: [] as ProblemeCodeItem[] };
+      return {
+        score: null,
+        cible: null,
+        items: [] as ProblemeCodeItem[],
+        couverture: null,
+      };
     }
-    return parserReponseQualite(qualiteEntry.response_text, qualiteEntry.sources ?? []);
+    return construireRapportQualiteDepuisResult(
+      qualiteEntry.result,
+      qualiteEntry.response_text,
+      qualiteEntry.sources ?? []
+    );
   }, [qualiteEntry]);
 
   const errorEntry = latestByType.error;
@@ -896,6 +905,8 @@ export function ProjectResultsTabs({
             scoreQualite={parsedQualite.score}
             cibleQualite={parsedQualite.cible}
             problemes={parsedQualite.items}
+            couverture={parsedQualite.couverture}
+            analyseEffectuee={qualiteEntry?.status === "completed"}
             chargementQualite={chargementQualite}
             erreurQualite={erreurQualite}
             diagnosticErreur={diagnosticErreur}

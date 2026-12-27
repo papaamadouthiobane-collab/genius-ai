@@ -2,11 +2,38 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 import chromadb
 from sentence_transformers import SentenceTransformer
+
+REGEX_REPO_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _est_fichier_env_sensible(fichier: str) -> bool:
+    """Retourne True pour .env et .env.* sauf .env.example."""
+    nom = Path(fichier.replace("\\", "/")).name.lower()
+    if nom == ".env.example":
+        return False
+    return nom == ".env" or nom.startswith(".env.")
+
+
+def _est_fichier_ignore(fichier: str) -> bool:
+    """Vérifie les exclusions même si le ZIP contient un dossier racine."""
+    norm = fichier.replace("\\", "/").lstrip("./")
+    if _est_fichier_env_sensible(norm):
+        return True
+
+    candidats = [norm]
+    if "/" in norm:
+        candidats.append(norm.split("/", 1)[1])
+
+    for cand in candidats:
+        if cand in IGNORE_FILES or cand.startswith(IGNORE_PREFIXES):
+            return True
+    return False
 
 # Nom du modèle local utilisé pour calculer les embeddings (aucune clé API requise)
 MODELE_EMBEDDING = "all-MiniLM-L6-v2"
@@ -60,8 +87,14 @@ def chercher_code(repo_id: str, query: str, k: int = 5) -> list[dict]:
         `end_line` et `content`. Retourne `[]` si le dépôt n'est pas indexé,
         si la collection est absente/vide ou si les paramètres sont invalides.
     """
-    # Vérifie la validité des entrées de base
-    if not repo_id or not query or not query.strip() or k <= 0:
+    # Vérifie la validité des entrées de base (et rejette tout repo_id hors [A-Za-z0-9_-]+)
+    if (
+        not repo_id
+        or not REGEX_REPO_ID.fullmatch(repo_id)
+        or not query
+        or not query.strip()
+        or k <= 0
+    ):
         return []
 
     # Empêche toute sortie du dossier indexes/ via repo_id
@@ -105,7 +138,7 @@ def chercher_code(repo_id: str, query: str, k: int = 5) -> list[dict]:
         infos = meta or {}
         fichier = str(infos.get("file", "")).replace("\\", "/")
 
-        if fichier in IGNORE_FILES or fichier.startswith(IGNORE_PREFIXES):
+        if _est_fichier_ignore(fichier):
             continue
 
         chunks.append(

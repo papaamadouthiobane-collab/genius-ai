@@ -6,6 +6,8 @@ import re
 
 from agent.tools.search import chercher_code
 
+REGEX_REPO_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+
 # Nombre maximal de chunks récupérés pour localiser la définition de la fonction
 NB_EXTRAITS_RECHERCHE = 8
 
@@ -50,7 +52,7 @@ def expliquer_fonction(repo_id: str, nom_fonction: str) -> dict:
         "extraits": [],
     }
 
-    if not repo_id or not nom_nettoye:
+    if not repo_id or not REGEX_REPO_ID.fullmatch(repo_id) or not nom_nettoye:
         return reponse_vide
 
     # Recherche les 8 chunks les plus proches du nom de la fonction

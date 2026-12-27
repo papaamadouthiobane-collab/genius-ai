@@ -2,9 +2,11 @@
 
 import { ReactNode, useMemo, useState } from "react";
 import {
+  CouvertureAnalyseQualite,
   GraviteProbleme,
   ProblemeCodeItem,
   Source,
+  SourceTypeProbleme,
   TypeProblemeCode,
 } from "../../_lib/projectAnalysis";
 
@@ -13,6 +15,8 @@ interface CodeAnalysisTabProps {
   scoreQualite: number | null;
   cibleQualite: string | null;
   problemes: ProblemeCodeItem[];
+  couverture?: CouvertureAnalyseQualite | null;
+  analyseEffectuee?: boolean;
   chargementQualite: boolean;
   erreurQualite: string | null;
   diagnosticErreur: { texte: string; sources: Source[]; message: string } | null;
@@ -88,6 +92,16 @@ const STYLES_GRAVITE: Record<GraviteProbleme, { label: string; classe: string }>
     label: "Faible",
     classe: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
   },
+  indeterminee: {
+    label: "À déterminer",
+    classe: "border-slate-600/70 bg-slate-800/70 text-slate-300",
+  },
+};
+
+const LABELS_SOURCE: Record<SourceTypeProbleme, string> = {
+  regle: "Règle d'analyse",
+  outil: "Outil",
+  ia: "IA",
 };
 
 export function CodeAnalysisTab({
@@ -95,6 +109,8 @@ export function CodeAnalysisTab({
   scoreQualite,
   cibleQualite,
   problemes,
+  couverture = null,
+  analyseEffectuee = false,
   chargementQualite,
   erreurQualite,
   diagnosticErreur,
@@ -110,39 +126,53 @@ export function CodeAnalysisTab({
   const [filtreType, setFiltreType] = useState<"tous" | TypeProblemeCode>("tous");
   const [filtreGravite, setFiltreGravite] = useState<"toutes" | GraviteProbleme>("toutes");
 
-  // Un diagnostic IA issu d'un message d'erreur collé par l'utilisateur reste une piste à valider,
-  // jamais une erreur confirmée automatiquement.
-  const nbSuggestionsIa =
-    problemes.filter((p) => p.type === "suggestion").length +
-    (diagnosticErreur ? 1 : 0);
+  // Compteurs alignés sur le filtre de gravité actif pour refléter exactement ce qui est affichable.
+  const problemesParGravite = useMemo(
+    () =>
+      problemes.filter(
+        (item) => filtreGravite === "toutes" || item.gravite === filtreGravite
+      ),
+    [problemes, filtreGravite]
+  );
+
+  // Un diagnostic IA issu d'un message d'erreur collé par l'utilisateur reste une piste à vérifier
+  // dont la gravité n'est pas confirmée (« À déterminer »).
+  const diagnosticIaVisiblePourGravite =
+    diagnosticErreur !== null &&
+    (filtreGravite === "toutes" || filtreGravite === "indeterminee");
 
   const comptes: Record<TypeProblemeCode, number> = {
-    erreur: problemes.filter((p) => p.type === "erreur").length,
-    qualite: problemes.filter((p) => p.type === "qualite").length,
-    avertissement: problemes.filter((p) => p.type === "avertissement").length,
-    suggestion: nbSuggestionsIa,
+    erreur: problemesParGravite.filter((p) => p.type === "erreur").length,
+    qualite: problemesParGravite.filter((p) => p.type === "qualite").length,
+    avertissement: problemesParGravite.filter((p) => p.type === "avertissement").length,
+    suggestion:
+      problemesParGravite.filter((p) => p.type === "suggestion").length +
+      (diagnosticIaVisiblePourGravite ? 1 : 0),
   };
 
   const totalElements =
     comptes.erreur + comptes.qualite + comptes.avertissement + comptes.suggestion;
+  const totalBrut = problemes.length + (diagnosticErreur ? 1 : 0);
 
   const problemesFiltres = useMemo(
     () =>
-      problemes.filter((item) => {
-        if (filtreType !== "tous" && item.type !== filtreType) return false;
-        if (filtreGravite !== "toutes" && item.gravite !== filtreGravite) return false;
-        return true;
-      }),
-    [problemes, filtreType, filtreGravite]
+      problemesParGravite.filter(
+        (item) => filtreType === "tous" || item.type === filtreType
+      ),
+    [problemesParGravite, filtreType]
   );
 
   const afficherDiagnosticIa =
-    diagnosticErreur !== null &&
-    (filtreType === "tous" || filtreType === "suggestion") &&
-    (filtreGravite === "toutes" || filtreGravite === "moyenne");
+    diagnosticIaVisiblePourGravite &&
+    (filtreType === "tous" || filtreType === "suggestion");
 
   const metaCategorie = (type: TypeProblemeCode) =>
     CATEGORIES.find((c) => c.id === type) ?? CATEGORIES[1];
+
+  const couverturePartielle =
+    couverture !== null &&
+    (couverture.fichiersLaissesDeCote.length > 0 ||
+      couverture.fichiersNonEnvoyesIa.length > 0);
 
   return (
     <div className="space-y-6">
@@ -343,8 +373,51 @@ export function CodeAnalysisTab({
           <option value="elevee">Élevée</option>
           <option value="moyenne">Moyenne</option>
           <option value="faible">Faible</option>
+          <option value="indeterminee">À déterminer</option>
         </select>
       </div>
+
+      {/* Bilan de couverture (distinct des risques) */}
+      {analyseEffectuee && !chargementQualite && !erreurQualite && couverture && (
+        <div
+          className={`rounded-xl border px-4 py-2.5 text-xs ${
+            couverturePartielle || couverture.statutIa === "indisponible"
+              ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
+              : "border-slate-800 bg-slate-950/45 text-slate-300"
+          }`}
+        >
+          <p>
+            <strong className="font-semibold">Couverture :</strong>{" "}
+            {couverture.nbFichiersAnalyses} fichier{couverture.nbFichiersAnalyses > 1 ? "s" : ""} analysé{couverture.nbFichiersAnalyses > 1 ? "s" : ""} ({couverture.nbLignesAnalysees} ligne{couverture.nbLignesAnalysees > 1 ? "s" : ""})
+            {couverture.statutIa === "indisponible" && (
+              <span> — analyse IA (Groq) indisponible, résultats par règles uniquement.</span>
+            )}
+            {couverture.nbRejeteesIa ? (
+              <span> — {couverture.nbRejeteesIa} suggestion{couverture.nbRejeteesIa > 1 ? "s" : ""} IA écartée{couverture.nbRejeteesIa > 1 ? "s" : ""} (référence invalide).</span>
+            ) : null}
+          </p>
+          {couverture.fichiersLaissesDeCote.length > 0 && (
+            <p className="mt-1 break-words text-[11px] opacity-90">
+              Non analysés ({couverture.fichiersLaissesDeCote.length}) :{" "}
+              {couverture.fichiersLaissesDeCote.slice(0, 6).join(", ")}
+              {couverture.fichiersLaissesDeCote.length > 6
+                ? ` (+${couverture.fichiersLaissesDeCote.length - 6} autre(s))`
+                : ""}
+              . Ces fichiers ne sont pas comptés comme des risques.
+            </p>
+          )}
+          {couverture.fichiersNonEnvoyesIa.length > 0 && (
+            <p className="mt-1 break-words text-[11px] opacity-90">
+              Non envoyés à l&apos;IA ({couverture.fichiersNonEnvoyesIa.length}) :{" "}
+              {couverture.fichiersNonEnvoyesIa.slice(0, 6).join(", ")}
+              {couverture.fichiersNonEnvoyesIa.length > 6
+                ? ` (+${couverture.fichiersNonEnvoyesIa.length - 6} autre(s))`
+                : ""}
+              .
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Chargement */}
       {(chargementQualite || chargementErreur) && (
@@ -384,11 +457,11 @@ export function CodeAnalysisTab({
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${STYLES_GRAVITE.moyenne.classe}`}>
-                Gravité moyenne
+              <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${STYLES_GRAVITE.indeterminee.classe}`}>
+                À déterminer
               </span>
               <span className="rounded-full border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-0.5 text-[10px] font-medium text-cyan-300">
-                Suggestion IA · À confirmer
+                IA · À confirmer
               </span>
             </div>
           </div>
@@ -420,17 +493,33 @@ export function CodeAnalysisTab({
         </article>
       )}
 
-      {/* Liste des observations issues du diagnostic */}
-      {totalElements === 0 && !chargementQualite && !chargementErreur ? (
+      {/* Liste des observations issues du diagnostic — distingue échec / réussite vide / non lancé */}
+      {erreurQualite && !chargementQualite ? (
+        <div
+          role="alert"
+          className="rounded-2xl border border-red-500/40 bg-red-950/40 p-6 text-center text-xs text-red-200"
+        >
+          <p className="font-semibold text-red-300">
+            L&apos;analyse du code n&apos;a pas abouti
+          </p>
+          <p className="mt-1">{erreurQualite}</p>
+        </div>
+      ) : totalBrut === 0 && !chargementQualite && !chargementErreur ? (
         <div className="rounded-2xl border border-dashed border-slate-700/70 bg-slate-950/40 p-8 text-center text-xs text-slate-400">
-          {scoreQualite !== null ? (
+          {analyseEffectuee || scoreQualite !== null ? (
             <>
               <p className="font-semibold text-emerald-300">
-                Aucun point bloquant ni avertissement relevé
+                Analyse terminée — aucun problème détecté
               </p>
               <p className="mt-1">
-                Le diagnostic de <code className="font-mono text-slate-300">{cibleQualite ?? "ce projet"}</code>{" "}
-                obtient un indice de santé de <strong>{scoreQualite}/100</strong>.
+                Le diagnostic de <code className="break-all font-mono text-slate-300">{cibleQualite ?? "ce projet"}</code>{" "}
+                s&apos;est déroulé correctement
+                {scoreQualite !== null && (
+                  <>
+                    {" "}avec un indice de santé de <strong>{scoreQualite}/100</strong>
+                  </>
+                )}
+                .
               </p>
             </>
           ) : (
@@ -445,7 +534,7 @@ export function CodeAnalysisTab({
         problemesFiltres.length === 0 &&
         !afficherDiagnosticIa && (
           <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-6 text-center text-xs text-slate-400">
-            Aucun élément ne correspond aux filtres choisis.
+            Aucun élément ne correspond aux filtres choisis ({totalElements} affichable{totalElements > 1 ? "s" : ""}).
           </div>
         )
       )}
@@ -454,19 +543,20 @@ export function CodeAnalysisTab({
         <div className="space-y-3">
           {problemesFiltres.map((item) => {
             const cat = metaCategorie(item.type);
-            const grav = STYLES_GRAVITE[item.gravite];
+            const grav = STYLES_GRAVITE[item.gravite] ?? STYLES_GRAVITE.indeterminee;
+            const sourceLabel = LABELS_SOURCE[item.sourceType ?? "regle"];
 
             return (
               <article
                 key={item.id}
-                className={`space-y-3 rounded-2xl border bg-slate-950/60 p-4 ${cat.accentCard}`}
+                className={`space-y-3 overflow-hidden rounded-2xl border bg-slate-950/60 p-4 ${cat.accentCard}`}
               >
                 <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="min-w-0 space-y-0.5">
-                    <h4 className="text-sm font-semibold text-slate-100">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <h4 className="break-words text-sm font-semibold text-slate-100">
                       {item.titre}
                     </h4>
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
                       <button
                         type="button"
                         onClick={() =>
@@ -477,12 +567,12 @@ export function CodeAnalysisTab({
                             outil: item.sourceOutil,
                           })
                         }
-                        className="font-mono text-cyan-300 hover:underline"
+                        className="max-w-full break-all text-left font-mono text-cyan-300 hover:underline"
                       >
                         {item.fichier}
                       </button>
                       {item.ligneDebut !== undefined && (
-                        <span className="rounded-md border border-slate-700/70 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                        <span className="shrink-0 rounded-md border border-slate-700/70 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
                           Ligne {item.ligneDebut}
                           {item.ligneFin && item.ligneFin !== item.ligneDebut
                             ? ` à ${item.ligneFin}`
@@ -494,10 +584,15 @@ export function CodeAnalysisTab({
 
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${grav.classe}`}>
-                      Gravité {grav.label.toLowerCase()}
+                      {item.gravite === "indeterminee"
+                        ? grav.label
+                        : `Gravité ${grav.label.toLowerCase()}`}
                     </span>
                     <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${cat.badgeClass}`}>
                       {cat.labelCourt}
+                    </span>
+                    <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300">
+                      {sourceLabel}
                     </span>
                     {!item.verifie && (
                       <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-400">
@@ -507,20 +602,32 @@ export function CodeAnalysisTab({
                   </div>
                 </div>
 
+                {item.extrait && (
+                  <pre className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 font-mono text-[11px] leading-relaxed text-slate-200">
+                    <code>{item.extrait}</code>
+                  </pre>
+                )}
+
                 <p className="text-xs leading-relaxed text-slate-200">
                   {item.description}
                 </p>
 
-                {item.explication && (
+                {item.explication && item.explication !== item.description && (
                   <div className="rounded-xl border border-slate-800 bg-slate-900/55 px-3 py-2 text-[11px] leading-relaxed text-slate-300">
-                    <strong className="text-slate-100">Pourquoi c&apos;est important :</strong>{" "}
+                    <strong className="text-slate-100">Impact :</strong>{" "}
                     {item.explication}
                   </div>
                 )}
 
                 {item.correction && (
                   <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs leading-relaxed text-emerald-300">
-                    <strong>Correction proposée :</strong> {item.correction}
+                    <strong>Action proposée :</strong> {item.correction}
+                  </div>
+                )}
+
+                {!item.correction && item.verification && (
+                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-200">
+                    <strong>Vérification à effectuer :</strong> {item.verification}
                   </div>
                 )}
               </article>
